@@ -83,6 +83,12 @@ from handlers.auto_generate import (
     schedule_auto
 )
 
+# NEW: admin image browser / delete
+from handlers.admin_images import (
+    cmd_images,
+    images_callback
+)
+
 from services.database import init_db
 
 
@@ -171,6 +177,9 @@ def main():
     # ADMIN
     app.add_handler(CommandHandler("admin", admin_handler))
     app.add_handler(CommandHandler("pending", pending_approval_handler))
+
+    # ADMIN IMAGE BANK (browse + delete)
+    app.add_handler(CommandHandler("images", cmd_images))
 
     # BATTLE TOPIC INPUT
     # FIX: group=-1 so it runs BEFORE every other text handler.
@@ -276,6 +285,14 @@ def main():
         CallbackQueryHandler(
             admin_callback_handler,
             pattern=r'^adm_'
+        )
+    )
+
+    # ADMIN IMAGE BANK CALLBACKS
+    app.add_handler(
+        CallbackQueryHandler(
+            images_callback,
+            pattern=r'^img(nav|del|yes|no):'
         )
     )
 
