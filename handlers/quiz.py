@@ -1,5 +1,5 @@
 """
-Group Quiz Handler - FIXED VERSION
+Group Quiz Handler - FIXED VERSION (+ image questions)
 """
 
 import uuid
@@ -20,6 +20,11 @@ from config import (
 )
 
 logger = logging.getLogger(__name__)
+
+# ─── SETTING ─────────────────────────────────────────────────────────
+# True  = /quiz can also pick image questions (picture is sent first)
+# False = /quiz hides image questions (old behaviour)
+SHOW_IMAGES_IN_QUIZ = True
 
 _question_start_times: dict = {}
 
@@ -248,7 +253,8 @@ async def quiz_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
 async def _run_solo_quiz(update, context, user_id,
                          subject=None, difficulty=None,
                          num_q=DEFAULT_QUESTIONS_PER_QUIZ):
-    mcqs = await get_mcqs_for_quiz(subject=subject, difficulty=difficulty, limit=num_q)
+    mcqs = await get_mcqs_for_quiz(subject=subject, difficulty=difficulty, limit=num_q,
+                                   with_images=SHOW_IMAGES_IN_QUIZ)
     if not mcqs:
         msg = "❌ No approved MCQs found for these filters. Try different settings."
         if update.callback_query:
@@ -288,6 +294,28 @@ async def _send_question_by_index(update, context, index: int):
     total = context.user_data.get("total", len(question_ids))
     text, keyboard = _build_question_msg(mcq, index + 1, total)
 
+    plain = f"Question {index+1}/{total}\n\n{mcq['question']}\n\nA. {mcq['option_a']}\nB. {mcq['option_b']}\nC. {mcq['option_c']}\nD. {mcq['option_d']}"
+
+    # ── Image question: send the picture first, then the question text ──
+    image_id = mcq.get("image_file_id")
+    if image_id and SHOW_IMAGES_IN_QUIZ:
+        chat = update.effective_chat
+        if update.callback_query:
+            try:
+                await update.callback_query.message.delete()
+            except Exception:
+                pass
+        try:
+            await chat.send_photo(photo=image_id)
+        except Exception as e:
+            logger.error("Quiz image send error: " + str(e))
+        try:
+            await chat.send_message(text, parse_mode="MarkdownV2", reply_markup=keyboard)
+        except Exception as e:
+            logger.error("Send question error: " + str(e))
+            await chat.send_message(plain, reply_markup=keyboard)
+        return
+
     try:
         if update.callback_query:
             await update.callback_query.edit_message_text(
@@ -299,7 +327,6 @@ async def _send_question_by_index(update, context, index: int):
             )
     except Exception as e:
         logger.error(f"Send question error: {e}")
-        plain = f"Question {index+1}/{total}\n\n{mcq['question']}\n\nA. {mcq['option_a']}\nB. {mcq['option_b']}\nC. {mcq['option_c']}\nD. {mcq['option_d']}"
         if update.callback_query:
             await update.callback_query.edit_message_text(plain, reply_markup=keyboard)
         else:
@@ -442,7 +469,8 @@ async def _launch_group_quiz(update, context, time_per_q: int):
     subject = context.user_data.get("gs_subject")
     num_q = context.user_data.get("gs_num", DEFAULT_QUESTIONS_PER_QUIZ)
 
-    mcqs = await get_mcqs_for_quiz(subject=subject, limit=num_q)
+    mcqs = await get_mcqs_for_quiz(subject=subject, limit=num_q,
+                                   with_images=SHOW_IMAGES_IN_QUIZ)
     if not mcqs:
         await query.edit_message_text("❌ Not enough approved MCQs for these settings.")
         return
