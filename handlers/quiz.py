@@ -37,6 +37,17 @@ def _escape(text: str) -> str:
     return text
 
 
+async def _clear_quiz_photo(update, context):
+    """Delete the picture of the previous image question (if any)."""
+    mid = context.user_data.pop("quiz_photo_msg", None)
+    if mid:
+        try:
+            await context.bot.delete_message(
+                chat_id=update.effective_chat.id, message_id=mid)
+        except Exception:
+            pass
+
+
 async def _filter_options(column: str, subject=None):
     """Subjects / difficulties that REALLY exist in the database, with counts.
     column is only ever "subject" or "difficulty" (set in this file)."""
@@ -314,6 +325,7 @@ async def _run_solo_quiz(update, context, user_id,
 
 
 async def _send_question_by_index(update, context, index: int):
+    await _clear_quiz_photo(update, context)
     question_ids = context.user_data.get("session_qs", [])
     if index >= len(question_ids):
         await _show_result(update, context)
@@ -347,7 +359,8 @@ async def _send_question_by_index(update, context, index: int):
             except Exception:
                 pass
         try:
-            await chat.send_photo(photo=image_id)
+            photo_msg = await chat.send_photo(photo=image_id)
+            context.user_data["quiz_photo_msg"] = photo_msg.message_id
         except Exception as e:
             logger.error("Quiz image send error: " + str(e))
         try:
@@ -461,6 +474,7 @@ async def _send_next_question(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def _show_result(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _clear_quiz_photo(update, context)
     score = context.user_data.get("score", 0)
     total = context.user_data.get("total", 0)
     accuracy = round(score * 100 / total, 1) if total > 0 else 0
