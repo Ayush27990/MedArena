@@ -11,7 +11,7 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 from services.database import (
     get_mcqs_for_quiz, create_quiz_session, get_quiz_session,
-    update_quiz_session, record_answer, add_xp, get_mcq_by_id
+    update_quiz_session, record_answer, add_xp, get_mcq_by_id, get_pool
 )
 from config import (
     SUBJECTS, DIFFICULTIES, DEFAULT_QUESTION_TIME,
@@ -35,6 +35,24 @@ def _escape(text: str) -> str:
     for ch in r"_*[]()~`>#+-=|{}.!":
         text = text.replace(ch, f"\\{ch}")
     return text
+
+
+async def _filter_options(column: str, subject=None):
+    """Subjects / difficulties that REALLY exist in the database, with counts.
+    column is only ever "subject" or "difficulty" (set in this file)."""
+    pool = await get_pool()
+    sql = ("SELECT " + column + " AS name, COUNT(*) AS n FROM mcqs "
+           "WHERE approved = TRUE AND " + column + " IS NOT NULL AND " + column + " <> ''")
+    params = []
+    if not SHOW_IMAGES_IN_QUIZ:
+        sql += " AND image_file_id IS NULL"
+    if subject:
+        sql += " AND subject = $1"
+        params.append(subject)
+    sql += " GROUP BY " + column + " ORDER BY n DESC, name"
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(sql, *params)
+    return [(r["name"], r["n"]) for r in rows][:30]
 
 
 def _build_question_msg(mcq, q_num: int, total: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -138,36 +156,59 @@ async def quiz_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     if data == "quiz_filter_subject":
-        kb = [[InlineKeyboardButton(s, callback_data=f"quiz_sub_{s}")] for s in SUBJECTS[:10]]
-        kb.append([InlineKeyboardButton("More ▶", callback_data="quiz_sub_more")])
-        await query.edit_message_text("📚 Select Subject:", reply_markup=InlineKeyboardMarkup(kb))
-        return
-
-    if data == "quiz_sub_more":
-        kb = [[InlineKeyboardButton(s, callback_data=f"quiz_sub_{s}")] for s in SUBJECTS[10:]]
-        kb.append([InlineKeyboardButton("◀ Back", callback_data="quiz_filter_subject")])
+        options = await _filter_options("subject")
+        if not options:
+            await query.edit_message_text("❌ No approved questions yet.")
+            return
+        context.user_data["quiz_subjects"] = [o[0] for o in options]
+        kb = [[InlineKeyboardButton(name + " (" + str(n) + ")", callback_data="quiz_sub_" + str(i))]
+              for i, (name, n) in enumerate(options)]
+        kb.append([InlineKeyboardButton("◀ Back", callback_data="quiz_menu")])
         await query.edit_message_text("📚 Select Subject:", reply_markup=InlineKeyboardMarkup(kb))
         return
 
     if data.startswith("quiz_sub_"):
-        subject = data[9:]
+        subjects = context.user_data.get("quiz_subjects", [])
+        idx = data[9:]
+        if not idx.isdigit() or int(idx) >= len(subjects):
+            await query.edit_message_text("⌛ This menu expired. Send /quiz again.")
+            return
+        subject = subjects[int(idx)]
         context.user_data["quiz_subject"] = subject
-        kb = [[InlineKeyboardButton(d, callback_data=f"quiz_diff_{d}")] for d in DIFFICULTIES]
+        options = await _filter_options("difficulty", subject)
+        context.user_data["quiz_diffs"] = [o[0] for o in options]
+        kb = [[InlineKeyboardButton(name + " (" + str(n) + ")", callback_data="quiz_diff_" + str(i))]
+              for i, (name, n) in enumerate(options)]
         kb.append([InlineKeyboardButton("Any Difficulty", callback_data="quiz_diff_ANY")])
         await query.edit_message_text(
-            f"📚 Subject: *{subject}*\n\nSelect difficulty:",
-            parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb)
+            "📚 Subject: " + subject + "\n\nSelect difficulty:",
+            reply_markup=InlineKeyboardMarkup(kb)
         )
         return
 
     if data == "quiz_filter_diff":
-        kb = [[InlineKeyboardButton(d, callback_data=f"quiz_diff_{d}")] for d in DIFFICULTIES]
+        context.user_data.pop("quiz_subject", None)
+        options = await _filter_options("difficulty")
+        if not options:
+            await query.edit_message_text("❌ No approved questions yet.")
+            return
+        context.user_data["quiz_diffs"] = [o[0] for o in options]
+        kb = [[InlineKeyboardButton(name + " (" + str(n) + ")", callback_data="quiz_diff_" + str(i))]
+              for i, (name, n) in enumerate(options)]
+        kb.append([InlineKeyboardButton("◀ Back", callback_data="quiz_menu")])
         await query.edit_message_text("🎯 Select Difficulty:", reply_markup=InlineKeyboardMarkup(kb))
         return
 
     if data.startswith("quiz_diff_"):
-        diff = data[10:]
-        diff = None if diff == "ANY" else diff
+        key = data[10:]
+        if key == "ANY":
+            diff = None
+        else:
+            diffs = context.user_data.get("quiz_diffs", [])
+            if not key.isdigit() or int(key) >= len(diffs):
+                await query.edit_message_text("⌛ This menu expired. Send /quiz again.")
+                return
+            diff = diffs[int(key)]
         subject = context.user_data.get("quiz_subject")
         await query.edit_message_text("⏳ Loading questions...")
         await _run_solo_quiz(update, context, user.id, subject=subject, difficulty=diff)
@@ -449,7 +490,8 @@ async def _show_result(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ])
 
     for key in ["session_qs", "q_index", "score", "total",
-                "current_mcq_id", "current_correct", "answered", "quiz_subject"]:
+                "current_mcq_id", "current_correct", "answered", "quiz_subject",
+                "quiz_subjects", "quiz_diffs"]:
         context.user_data.pop(key, None)
 
     if update.callback_query:
