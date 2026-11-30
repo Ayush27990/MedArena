@@ -141,8 +141,8 @@ def _lobby_markup(t: dict = None) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("▶ Start tournament", callback_data="tn_start"),
          InlineKeyboardButton("❌ Cancel", callback_data="tn_cancel")],
     ]
-    if t and t.get("test"):
-        rows.insert(0, [InlineKeyboardButton("🤖 Add test player", callback_data="tn_bot")])
+    if t:
+        rows.insert(0, [InlineKeyboardButton("🤖 Add bot player", callback_data="tn_bot")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -260,11 +260,8 @@ async def tournament_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     if data == "tn_bot":
-        if not t.get("test"):
-            await q.answer("Test players only work in a private chat.", show_alert=True)
-            return
         if not _is_admin(user.id, t):
-            await q.answer("Only admins can add test players.", show_alert=True)
+            await q.answer("Only admins can add bot players.", show_alert=True)
             return
         if len(t["players"]) >= MAX_PLAYERS:
             await q.answer("The tournament is full.", show_alert=True)
