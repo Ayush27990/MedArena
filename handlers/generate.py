@@ -7,7 +7,9 @@ AI MCQ drafts with admin approval - the shared core.
 EVERY draft, whatever made it (/generate, auto drafts, polls, text, images, PDFs),
 works the same way:
   - tap group names to tick one or several, then "Send to selected"
-  - when there are 2+ drafts, a last message sends ALL waiting drafts to the ticked groups
+  - OR tap "Save only" to approve it into the question bank WITHOUT posting it to any group
+  - when there are 2+ drafts, a last message can send ALL waiting drafts to the ticked groups,
+    or save ALL waiting drafts without posting
 Nothing is posted until you tap a Send button.
 
 Each draft also has:
@@ -164,6 +166,7 @@ def _markup(batch: str, data: dict, idx: int) -> InlineKeyboardMarkup:
         InlineKeyboardButton(f"📤 Send to selected ({len(item['selected'])})", callback_data=f"gen_ok|{batch}|{idx}"),
         InlineKeyboardButton("🗑 Skip", callback_data=f"gen_no|{batch}|{idx}"),
     ])
+    rows.append([InlineKeyboardButton("💾 Save only (don't post)", callback_data=f"gen_sv|{batch}|{idx}")])
     rows += _review_rows(batch, idx, bool(item["mcq"].get("image_file_id")))
     return InlineKeyboardMarkup(rows)
 
@@ -173,14 +176,17 @@ def _waiting(data: dict) -> int:
 
 
 def _panel_text(data: dict) -> str:
-    return (f"📦 Send several at once: {_waiting(data)} draft(s) waiting.\n"
-            "Tick the groups, then send. Skip any draft you don't want first.")
+    return (f"📦 Do several at once: {_waiting(data)} draft(s) waiting.\n"
+            "Tick the groups and send them, or save them all without posting. "
+            "Skip any draft you don't want first.")
 
 
 def _panel_markup(batch: str, data: dict) -> InlineKeyboardMarkup:
     rows = _group_rows(data, data["selected"], lambda g: f"gen_g|{batch}|{g}")
     rows.append([InlineKeyboardButton(
         f"📤 Send ALL waiting ({_waiting(data)}) to selected", callback_data=f"gen_all|{batch}|0")])
+    rows.append([InlineKeyboardButton(
+        f"💾 Save ALL waiting ({_waiting(data)}) — don't post", callback_data=f"gen_svall|{batch}|0")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -326,7 +332,7 @@ async def generate_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ─────────────────────────────────────────────────────────────
-# Posting to groups
+# Posting to groups / saving
 # ─────────────────────────────────────────────────────────────
 
 async def _post_one(context, chat_id: int, mcq: dict) -> None:
@@ -354,6 +360,18 @@ async def _post_one(context, chat_id: int, mcq: dict) -> None:
         await context.bot.send_poll(chat_id=chat_id, question=mcq["question"], **poll_kwargs)
 
 
+async def _save_to_database(mcq: dict, admin_id: int):
+    """Save one MCQ as an APPROVED question. Returns the hash if saved, None if it was a duplicate."""
+    return await _process_mcq_dict(
+        {"question": mcq["question"], "options": list(mcq["options"]),
+         "correct": mcq["correct"], "explanation": mcq.get("explanation"),
+         "image_file_id": mcq.get("image_file_id"),
+         "image_layout": _effective_layout(mcq) if mcq.get("image_file_id") else None,
+         "subject": mcq.get("subject"), "topic": mcq.get("topic")},
+        "gemini", 0, admin_id, True,
+    )
+
+
 async def _post_to_groups(context: ContextTypes.DEFAULT_TYPE, mcq: dict, admin_id: int,
                           chat_ids: list[int]) -> tuple[int, list[int]]:
     """Post one MCQ to the chosen groups. Returns (ok_count, failed_chat_ids)."""
@@ -369,14 +387,7 @@ async def _post_to_groups(context: ContextTypes.DEFAULT_TYPE, mcq: dict, admin_i
     # Save to the database too (approved), so it can be used in quizzes. Never block posting on this.
     if ok:
         try:
-            await _process_mcq_dict(
-                {"question": mcq["question"], "options": list(mcq["options"]),
-                 "correct": mcq["correct"], "explanation": mcq.get("explanation"),
-                 "image_file_id": mcq.get("image_file_id"),
-                 "image_layout": _effective_layout(mcq) if mcq.get("image_file_id") else None,
-                 "subject": mcq.get("subject"), "topic": mcq.get("topic")},
-                "gemini", 0, admin_id, True,
-            )
+            await _save_to_database(mcq, admin_id)
         except Exception:
             logger.exception("Could not save generated MCQ to database")
     return ok, failed
@@ -532,6 +543,34 @@ async def _send_item(context, data: dict, batch: str, idx: int, chats: list[int]
     return False
 
 
+async def _save_item(context, data: dict, batch: str, idx: int, admin_id: int) -> str:
+    """Approve one draft into the question bank WITHOUT posting it. Returns saved | duplicate | error."""
+    item = data["items"][idx]
+    item["busy"] = True                      # set before any await: blocks double taps
+    try:
+        saved = await _save_to_database(item["mcq"], admin_id)
+        result = "saved" if saved else "duplicate"
+    except Exception:
+        logger.exception("Could not save the draft")
+        result = "error"
+    finally:
+        item["busy"] = False
+
+    if result == "saved":
+        item["status"] = "saved"
+        await _clear_buttons(
+            context, data["chat_id"], item["msg_id"],
+            _preview_text(idx, len(data["items"]), item["mcq"]) +
+            "\n\n💾 Saved as an approved question — not posted to any group")
+    elif result == "duplicate":
+        item["note"] = "⚠️ This question is already in the question bank (duplicate), so nothing new was saved."
+        await _render(context, data, batch, idx)
+    else:
+        item["note"] = "⚠️ Could not save this question. Please try again."
+        await _render(context, data, batch, idx)
+    return result
+
+
 async def _update_panel(context, data: dict, batch: str) -> None:
     if not data.get("panel_msg_id"):
         return
@@ -591,7 +630,7 @@ async def generate_callback_handler(update: Update, context: ContextTypes.DEFAUL
     items = data["items"]
     admin_id = q.from_user.id
 
-    # ── Panel: tick groups / send every waiting draft ──
+    # ── Panel: tick groups / send every waiting draft / save every waiting draft ──
     if action == "gen_g":
         _toggle(data, data["selected"], idx_raw)
         await q.answer()
@@ -626,6 +665,30 @@ async def generate_callback_handler(update: Update, context: ContextTypes.DEFAUL
         await context.bot.send_message(data["chat_id"], summary)
         return
 
+    if action == "gen_svall":
+        if data.get("sending_all"):
+            await q.answer("Already working…")
+            return
+        data["sending_all"] = True
+        saved_n, problems = 0, 0
+        try:
+            await q.answer("Saving all…")
+            for i, item in enumerate(items):
+                if item["status"] or item["busy"]:
+                    continue
+                if await _save_item(context, data, batch, i, admin_id) == "saved":
+                    saved_n += 1
+                else:
+                    problems += 1
+        finally:
+            data["sending_all"] = False
+        await _update_panel(context, data, batch)
+        summary = f"💾 Saved {saved_n} question(s) as approved — not posted to any group."
+        if problems:
+            summary += f"\n⚠️ {problems} draft(s) were duplicates or had a problem. See the note under each one."
+        await context.bot.send_message(data["chat_id"], summary)
+        return
+
     # ── Buttons under one draft ──
     which = ""
     if action == "gen_s":
@@ -655,6 +718,12 @@ async def generate_callback_handler(update: Update, context: ContextTypes.DEFAUL
             return
         await q.answer("Sending…")
         await _send_item(context, data, batch, idx, chats, admin_id)
+        await _update_panel(context, data, batch)
+        return
+
+    if action == "gen_sv":
+        await q.answer("Saving…")
+        await _save_item(context, data, batch, idx, admin_id)
         await _update_panel(context, data, batch)
         return
 
