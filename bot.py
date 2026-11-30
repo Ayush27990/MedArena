@@ -90,6 +90,13 @@ from handlers.admin_images import (
     images_text_handler
 )
 
+# NEW: knockout tournament (played in the group chat)
+from handlers.tournament import (
+    tournament_handler,
+    endtournament_handler,
+    tournament_callback
+)
+
 from services.database import init_db
 
 
@@ -181,6 +188,10 @@ def main():
 
     # ADMIN IMAGE BANK (browse + delete)
     app.add_handler(CommandHandler("images", cmd_images))
+
+    # KNOCKOUT TOURNAMENT
+    app.add_handler(CommandHandler("tournament", tournament_handler))
+    app.add_handler(CommandHandler("endtournament", endtournament_handler))
 
     # ADMIN IMAGE EDIT (reply to the "send new subject/note" prompt)
     app.add_handler(
@@ -295,6 +306,14 @@ def main():
         CallbackQueryHandler(
             admin_callback_handler,
             pattern=r'^adm_'
+        )
+    )
+
+    # TOURNAMENT CALLBACKS
+    app.add_handler(
+        CallbackQueryHandler(
+            tournament_callback,
+            pattern=r'^tn_'
         )
     )
 
