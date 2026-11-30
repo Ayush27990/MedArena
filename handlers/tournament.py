@@ -1,22 +1,25 @@
 """
 Knockout Tournament (played in the group chat)
 
-  /tournament [subject]   admin starts a lobby in a group; players tap Join
+  /tournament [topic]     admin starts a lobby; players tap Join
+                          (topic is matched against subject, topic and question text)
   Start button            admin starts the knockout bracket
   /endtournament          admin stops a running tournament
 
 Rules
   - 1v1 matches, one match at a time, everyone watches in the group
-  - every question: the FASTEST CORRECT answer wins the point
-  - a wrong answer locks that player out of that question
-  - first to POINTS_TO_WIN points wins the match (after NORMAL_QUESTIONS the
-    leader wins; a tie goes to sudden-death questions)
+  - every match has QUESTIONS_PER_MATCH questions; BOTH players answer each one
+  - the player with MORE CORRECT answers wins the match
+  - tie on correct answers: the player with the faster total time on their
+    correct answers wins (still equal: coin toss)
   - odd number of players: some players get a "bye" (free pass) in round 1
+  - in a PRIVATE chat with the bot it runs in test mode, with practice bot players
 """
 
 import asyncio
 import logging
 import random
+import time
 import uuid
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
@@ -28,10 +31,8 @@ logger = logging.getLogger(__name__)
 # ─── Settings you can change ─────────────────────────────────────────
 MAX_PLAYERS = 32
 MIN_PLAYERS = 2
-POINTS_TO_WIN = 3        # first to 3 questions wins the match
-NORMAL_QUESTIONS = 5     # after 5 questions the leader wins; a tie = sudden death
-MAX_QUESTIONS = 10       # safety limit per match
-TIME_PER_Q = 25          # seconds per question
+QUESTIONS_PER_MATCH = 5   # both players answer every question
+TIME_PER_Q = 30           # seconds per question
 MIN_QUESTIONS_NEEDED = 10
 XP_MATCH_WIN = 20
 XP_CHAMPION = 100
@@ -55,7 +56,7 @@ async def _count_questions(subject):
     sql = "SELECT COUNT(*) FROM mcqs WHERE approved = TRUE"
     params = []
     if subject:
-        sql += " AND subject ILIKE $1"
+        sql += " AND (subject ILIKE $1 OR topic ILIKE $1 OR question ILIKE $1)"
         params.append("%" + subject + "%")
     async with pool.acquire() as conn:
         return await conn.fetchval(sql, *params)
@@ -66,7 +67,7 @@ async def _fetch_questions(subject, limit):
     sql = "SELECT * FROM mcqs WHERE approved = TRUE"
     params = []
     if subject:
-        sql += " AND subject ILIKE $1"
+        sql += " AND (subject ILIKE $1 OR topic ILIKE $1 OR question ILIKE $1)"
         params.append("%" + subject + "%")
     sql += " ORDER BY RANDOM() LIMIT " + str(int(limit))
     async with pool.acquire() as conn:
@@ -77,7 +78,8 @@ async def _pick_questions(t: dict):
     """Questions for one match. Avoids repeating questions already used in this tournament."""
     rows = await _fetch_questions(t["subject"], 40)
     fresh = [r for r in rows if r["id"] not in t["used"]]
-    chosen = fresh[:MAX_QUESTIONS] if len(fresh) >= NORMAL_QUESTIONS + 1 else list(rows)[:MAX_QUESTIONS]
+    pool = fresh if len(fresh) >= QUESTIONS_PER_MATCH else list(rows)
+    chosen = pool[:QUESTIONS_PER_MATCH]
     for r in chosen:
         t["used"].add(r["id"])
     return chosen
@@ -116,9 +118,9 @@ def _lobby_text(t: dict) -> str:
     names = list(t["players"].values())
     text = "🏆 Knockout Tournament\n"
     if t["subject"]:
-        text += "📚 Subject: " + t["subject"] + "\n"
-    text += ("⚔️ 1v1 matches · first to " + str(POINTS_TO_WIN) +
-             " points · fastest correct answer wins\n")
+        text += "📚 Topic: " + t["subject"] + "\n"
+    text += ("⚔️ 1v1 matches · " + str(QUESTIONS_PER_MATCH) +
+             " questions each · most correct answers wins\n")
     text += "\n👥 Players (" + str(len(names)) + "/" + str(MAX_PLAYERS) + "):\n"
     if names:
         text += "\n".join(str(i + 1) + ". " + n for i, n in enumerate(names))
@@ -303,24 +305,23 @@ async def tournament_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     await q.answer()
 
 
+# ─── Answers ─────────────────────────────────────────────────────────
+
 def _apply_answer(q: dict, uid: int, letter: str) -> str:
-    """Applies one answer. Returns: not_player | late | already | correct | wrong.
+    """Records one player's answer. Returns: not_player | already | ok.
     No awaits in here, so two quick taps can't race."""
     if uid not in q["players"]:
         return "not_player"
-    if q["winner"]:
-        return "late"
-    if uid in q["locked"]:
+    if uid in q["answers"]:
         return "already"
-    q["taps"] += 1
-    q["locked"].add(uid)
-    if letter == q["correct"]:
-        q["winner"] = uid
-        q["event"].set()
-        return "correct"
-    if len(q["locked"]) >= 2:
-        q["event"].set()
-    return "wrong"
+    q["answers"][uid] = {
+        "letter": letter,
+        "correct": letter == q["correct"],
+        "time": time.monotonic() - q["start"],
+    }
+    if len(q["answers"]) >= len(q["players"]):
+        q["event"].set()          # both answered: close the question early
+    return "ok"
 
 
 async def _handle_answer(query, t: dict, token: str, letter: str):
@@ -332,19 +333,15 @@ async def _handle_answer(query, t: dict, token: str, letter: str):
     result = _apply_answer(q, query.from_user.id, letter)
     if result == "not_player":
         await query.answer("Only the two players in this match can answer 🙂", show_alert=True)
-    elif result == "late":
-        await query.answer("Too late — your opponent was first.")
     elif result == "already":
         await query.answer("You already answered this one.")
-    elif result == "correct":
-        await query.answer("✅ Correct — you were first!")
     else:
-        await query.answer("❌ Wrong! Wait and see if your opponent gets it.")
+        await query.answer("🔒 Answer locked in!")
 
 
 async def _bot_answer(t: dict, state: dict, pid: int, letters: list):
     """A practice (test) player: answers after a few seconds, right about 60% of the time."""
-    await asyncio.sleep(random.uniform(3, 12))
+    await asyncio.sleep(random.uniform(3, 15))
     if t.get("q") is not state:
         return
     if random.random() < 0.6:
@@ -358,7 +355,7 @@ async def _bot_answer(t: dict, state: dict, pid: int, letters: list):
 # ─── Playing the tournament ──────────────────────────────────────────
 
 async def _ask_question(bot, t: dict, mcq, q_no: int, p1: dict, p2: dict, scores: dict):
-    """Post one question and wait for the first correct answer. Returns (winner_id or None, taps)."""
+    """Post one question; both players answer. Returns {player_id: {"correct", "time", "letter"}}."""
     chat_id = t["chat_id"]
 
     opts = [("A", mcq["option_a"]), ("B", mcq["option_b"]),
@@ -369,19 +366,18 @@ async def _ask_question(bot, t: dict, mcq, q_no: int, p1: dict, p2: dict, scores
 
     token = uuid.uuid4().hex[:6]
     state = {
-        "token": token, "players": {p1["id"], p2["id"]}, "locked": set(),
-        "winner": None, "taps": 0, "correct": mcq["correct"], "event": asyncio.Event(),
+        "token": token, "players": {p1["id"], p2["id"]}, "answers": {},
+        "correct": mcq["correct"], "event": asyncio.Event(), "start": time.monotonic(),
     }
     t["q"] = state
 
     def header(s1, s2):
-        return ("❓ Question " + str(q_no) + " · " + p1["name"] + " " + str(s1) +
-                " : " + str(s2) + " " + p2["name"])
+        return ("❓ Question " + str(q_no) + "/" + str(QUESTIONS_PER_MATCH) + " · " +
+                p1["name"] + " " + str(s1) + " : " + str(s2) + " " + p2["name"])
 
-    s1, s2 = scores[p1["id"]], scores[p2["id"]]
-    text = (header(s1, s2) + "\n\n" + str(mcq["question"]) + "\n\n" +
+    text = (header(scores[p1["id"]], scores[p2["id"]]) + "\n\n" + str(mcq["question"]) + "\n\n" +
             "\n".join(l + ". " + str(o) for l, o in opts) +
-            "\n\n⚡ Fastest correct answer wins! (" + str(TIME_PER_Q) + "s)")
+            "\n\n⏱ " + str(TIME_PER_Q) + "s · both players answer · the answer stays hidden until the end")
     kb = InlineKeyboardMarkup([[
         InlineKeyboardButton(l, callback_data="tn_a:" + token + ":" + l) for l, _ in opts
     ]])
@@ -395,6 +391,7 @@ async def _ask_question(bot, t: dict, mcq, q_no: int, p1: dict, p2: dict, scores
             logger.exception("Could not send the tournament image")
 
     msg = await bot.send_message(chat_id, text, reply_markup=kb)
+    state["start"] = time.monotonic()
 
     for pid in (p1["id"], p2["id"]):
         if pid in t["bots"]:
@@ -408,24 +405,23 @@ async def _ask_question(bot, t: dict, mcq, q_no: int, p1: dict, p2: dict, scores
         pass
     t["q"] = None   # closes the question: later taps are ignored
 
-    winner_id = state["winner"]
+    answers = state["answers"]
     new_scores = dict(scores)
-    if winner_id:
-        new_scores[winner_id] += 1
-    winner_name = ""
-    if winner_id:
-        winner_name = p1["name"] if winner_id == p1["id"] else p2["name"]
-
-    if winner_id:
-        line = "✅ " + winner_name + " answered first and wins the point!"
-    elif state["taps"] == 0:
-        line = "⏱ Time's up — nobody answered."
-    else:
-        line = "❌ Nobody got it right."
+    lines = []
+    for p in (p1, p2):
+        a = answers.get(p["id"])
+        if a is None:
+            lines.append("⏱ " + p["name"] + " — no answer")
+        elif a["correct"]:
+            new_scores[p["id"]] += 1
+            lines.append("✅ " + p["name"] + " — correct (" + format(a["time"], ".1f") + "s)")
+        else:
+            lines.append("❌ " + p["name"] + " — wrong (chose " + a["letter"] + ")")
 
     correct_text = dict(opts).get(mcq["correct"], "")
     result = (header(new_scores[p1["id"]], new_scores[p2["id"]]) + "\n\n" + str(mcq["question"]) +
-              "\n\n" + line + "\nCorrect answer: " + str(mcq["correct"]) + ". " + str(correct_text))
+              "\n\n" + "\n".join(lines) +
+              "\n\nCorrect answer: " + str(mcq["correct"]) + ". " + str(correct_text))
     explanation = (mcq.get("explanation") or "").strip()
     if explanation:
         result += "\n\n📖 " + explanation[:500]
@@ -440,7 +436,7 @@ async def _ask_question(bot, t: dict, mcq, q_no: int, p1: dict, p2: dict, scores
             await bot.delete_message(chat_id=chat_id, message_id=photo_id)
         except Exception:
             pass
-    return winner_id, state["taps"]
+    return answers
 
 
 async def _play_match(bot, t: dict, p1: dict, p2: dict, round_label: str):
@@ -449,7 +445,8 @@ async def _play_match(bot, t: dict, p1: dict, p2: dict, round_label: str):
     await bot.send_message(
         chat_id,
         "⚔️ " + round_label + "\n" + p1["name"] + "  vs  " + p2["name"] +
-        "\n\nFirst to " + str(POINTS_TO_WIN) + " points. Get ready…")
+        "\n\n" + str(QUESTIONS_PER_MATCH) + " questions — the player with the most correct "
+        "answers wins. If it's a tie, faster answers win. Get ready…")
     await asyncio.sleep(4)
 
     questions = await _pick_questions(t)
@@ -459,40 +456,41 @@ async def _play_match(bot, t: dict, p1: dict, p2: dict, round_label: str):
         return None
 
     scores = {p1["id"]: 0, p2["id"]: 0}
-    q_no, idle = 0, 0
+    times = {p1["id"]: 0.0, p2["id"]: 0.0}     # total time of CORRECT answers (tie-break)
+    idle = 0
 
-    while True:
+    for q_no in range(1, QUESTIONS_PER_MATCH + 1):
         if t["cancel"]:
             return None
-        mcq = questions[q_no % len(questions)]
-        q_no += 1
-        winner_id, taps = await _ask_question(bot, t, mcq, q_no, p1, p2, scores)
+        mcq = questions[(q_no - 1) % len(questions)]
+        answers = await _ask_question(bot, t, mcq, q_no, p1, p2, scores)
         if t["cancel"]:
             return None
-        if winner_id:
-            scores[winner_id] += 1
-        idle = idle + 1 if taps == 0 else 0
-
-        s1, s2 = scores[p1["id"]], scores[p2["id"]]
-        if s1 >= POINTS_TO_WIN or s2 >= POINTS_TO_WIN:
-            break
-        if q_no >= NORMAL_QUESTIONS and s1 != s2:
-            break
-        if idle >= 2 or q_no >= MAX_QUESTIONS:
+        for uid, a in answers.items():
+            if a["correct"]:
+                scores[uid] += 1
+                times[uid] += a["time"]
+        idle = idle + 1 if not answers else 0
+        if idle >= 2:           # both players away for 2 questions in a row
             break
 
     s1, s2 = scores[p1["id"]], scores[p2["id"]]
+    t1, t2 = times[p1["id"]], times[p2["id"]]
     if s1 > s2:
         winner, note = p1, ""
     elif s2 > s1:
         winner, note = p2, ""
+    elif s1 > 0 and t1 != t2:
+        winner = p1 if t1 < t2 else p2
+        note = " (tied on score — faster correct answers win ⚡)"
     else:
         winner = random.choice([p1, p2])
         note = " (tied — decided by a coin toss 🪙)"
 
     await bot.send_message(
         chat_id,
-        "🏁 " + winner["name"] + " wins " + str(max(s1, s2)) + "–" + str(min(s1, s2)) + "!" + note)
+        "🏁 " + winner["name"] + " wins the match " + str(max(s1, s2)) + "–" + str(min(s1, s2)) +
+        "!" + note)
     try:
         await add_xp(winner["id"], XP_MATCH_WIN)
     except Exception:
