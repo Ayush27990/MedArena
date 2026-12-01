@@ -23,7 +23,6 @@ from telegram import Update
 from telegram.ext import ContextTypes
 from config import ADMIN_IDS
 from services.gemini_service import generate_mcqs, generate_image_mcqs, GeminiError
-from services.database import add_bank_image
 from handlers.generate import send_drafts, download_file, pick_layout, NoTargetGroups
 from handlers import import_mcq
 
@@ -170,12 +169,14 @@ async def source_photo_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     extra = ""
     first_visual = next((r for r in results if r["uses_image"]), None)
     if first_visual:
-        try:
-            await add_bank_image(photo.file_id, photo.file_unique_id,
-                                 first_visual["subject"], first_visual["topic"], user.id)
-            extra = "💾 Image saved in the image bank (used by /auto and battle mode)."
-        except Exception:
-            logger.exception("Could not save the image in the bank")
+        # NOT saved yet. The image goes into the image bank only when you press
+        # Save only / Send / Save ALL / Send ALL on one of its questions.
+        waiting = import_mcq.PENDING_BANK_IMAGES
+        while len(waiting) >= import_mcq.MAX_PENDING_BANK_IMAGES:
+            waiting.pop(next(iter(waiting)))
+        waiting[photo.file_id] = (photo.file_unique_id, first_visual["subject"],
+                                  first_visual["topic"], user.id)
+        extra = "🖼 The image is NOT saved yet. It is saved when you approve a question."
 
     kind = ("image" if first_visual else "image (text page)") + (" + caption" if caption else "")
     await _send_batch(context, status, msg.chat_id, mcqs, kind=kind, wanted=SOURCE_DRAFT_COUNT,
