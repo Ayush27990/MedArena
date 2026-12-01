@@ -321,7 +321,7 @@ def main():
     app.add_handler(
         CallbackQueryHandler(
             images_callback,
-            pattern=r'^img(nav|del|yes|no|edit):'
+            pattern=r'^img(nav|del|yes|no|edit|q):'
         )
     )
 
