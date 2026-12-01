@@ -98,9 +98,8 @@ def _keyboard(row, offset, total, qcount=0):
     rows = []
     if nav:
         rows.append(nav)
-    if qcount > 0:
-        rows.append([InlineKeyboardButton(
-            "❓ Questions (" + str(qcount) + ")", callback_data="imgq:o:" + rid)])
+    rows.append([InlineKeyboardButton(
+        "❓ Questions (" + str(qcount) + ")", callback_data="imgq:o:" + rid)])
     rows.append(edit)
     rows.append(delete)
     return InlineKeyboardMarkup(rows)
