@@ -14,7 +14,7 @@ import re
 from telegram import Update
 from telegram.ext import ContextTypes
 from config import ADMIN_IDS, SOURCE_CHAT_IDS
-from services.database import insert_mcq, update_mcq_explanation_by_hash, update_mcq
+from services.database import insert_mcq, update_mcq_explanation_by_hash, update_mcq, add_bank_image
 from services.ai_service import (
     categorize_mcq, parse_text_mcq, parse_pdf_text, ocr_image_to_mcqs, find_correct_answer_from_explanation
 )
@@ -24,6 +24,12 @@ logger = logging.getLogger(__name__)
 # In-memory stores per chat_id
 _pending_question: dict = {}     # chat_id -> {question, options, hash} from text step
 _pending_explanation: dict = {}  # chat_id -> {hash, options} waiting for explanation
+
+# Images waiting for your approval. source_draft.py fills this when you send a photo.
+# The image goes into image_bank ONLY when one of its questions is saved / sent.
+# file_id -> (file_unique_id, subject, note, user_id)
+PENDING_BANK_IMAGES: dict = {}
+MAX_PENDING_BANK_IMAGES = 200
 
 
 def _make_hash(question: str, option_a: str) -> str:
@@ -124,6 +130,16 @@ async def _process_mcq_dict(mcq: dict, source_type: str, chat_id: int,
     }
 
     inserted_id = await insert_mcq(data)
+
+    # You approved a question that uses a waiting image -> now save the image too.
+    if image_file_id and image_file_id in PENDING_BANK_IMAGES:
+        uid, bank_subject, bank_note, bank_user = PENDING_BANK_IMAGES[image_file_id]
+        try:
+            await add_bank_image(image_file_id, uid, bank_subject, bank_note, bank_user)
+            PENDING_BANK_IMAGES.pop(image_file_id, None)
+        except Exception:
+            logger.exception("Could not save the image in the image bank")
+
     return mcq_hash if inserted_id is not None else None
 
 
