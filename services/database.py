@@ -108,6 +108,10 @@ async def init_db():
             ALTER TABLE mcqs ADD COLUMN IF NOT EXISTS image_file_id TEXT;
             ALTER TABLE mcqs ADD COLUMN IF NOT EXISTS image_layout  TEXT;
 
+            -- Integrated questions: extra subjects a question also belongs to (NULL = not worked out yet)
+            ALTER TABLE mcqs ADD COLUMN IF NOT EXISTS related_subjects TEXT[];
+            CREATE INDEX IF NOT EXISTS idx_mcqs_related ON mcqs USING GIN (related_subjects);
+
             -- Real images you sent to the bot; auto + battle mode write questions from these
             CREATE TABLE IF NOT EXISTS image_bank (
                 id             SERIAL PRIMARY KEY,
@@ -166,7 +170,7 @@ async def get_mcqs_for_quiz(subject=None, topic=None, difficulty=None, limit=10,
     params = []
     i = 1
     if subject:
-        filters.append(f"subject = ${i}"); params.append(subject); i += 1
+        filters.append(f"(subject = ${i} OR ${i} = ANY(COALESCE(related_subjects, '{{}}')))"); params.append(subject); i += 1
     if topic:
         filters.append(f"topic ILIKE ${i}"); params.append(f"%{topic}%"); i += 1
     if difficulty:
@@ -189,7 +193,7 @@ async def search_mcqs(keyword=None, subject=None, topic=None, difficulty=None, l
         filters.append(f"(question ILIKE ${i} OR explanation ILIKE ${i})")
         params.append(f"%{keyword}%"); i += 1
     if subject:
-        filters.append(f"subject = ${i}"); params.append(subject); i += 1
+        filters.append(f"(subject = ${i} OR ${i} = ANY(COALESCE(related_subjects, '{{}}')))"); params.append(subject); i += 1
     if topic:
         filters.append(f"topic ILIKE ${i}"); params.append(f"%{topic}%"); i += 1
     if difficulty:
