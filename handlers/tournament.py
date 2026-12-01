@@ -56,7 +56,8 @@ async def _count_questions(subject):
     sql = "SELECT COUNT(*) FROM mcqs WHERE approved = TRUE"
     params = []
     if subject:
-        sql += " AND (subject ILIKE $1 OR topic ILIKE $1 OR question ILIKE $1)"
+        sql += (" AND (subject ILIKE $1 OR topic ILIKE $1 OR question ILIKE $1"
+                ' OR EXISTS (SELECT 1 FROM unnest(related_subjects) rs WHERE rs ILIKE $1))')
         params.append("%" + subject + "%")
     async with pool.acquire() as conn:
         return await conn.fetchval(sql, *params)
@@ -67,7 +68,8 @@ async def _fetch_questions(subject, limit):
     sql = "SELECT * FROM mcqs WHERE approved = TRUE"
     params = []
     if subject:
-        sql += " AND (subject ILIKE $1 OR topic ILIKE $1 OR question ILIKE $1)"
+        sql += (" AND (subject ILIKE $1 OR topic ILIKE $1 OR question ILIKE $1"
+                ' OR EXISTS (SELECT 1 FROM unnest(related_subjects) rs WHERE rs ILIKE $1))')
         params.append("%" + subject + "%")
     sql += " ORDER BY RANDOM() LIMIT " + str(int(limit))
     async with pool.acquire() as conn:
