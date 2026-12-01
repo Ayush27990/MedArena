@@ -90,6 +90,9 @@ from handlers.admin_images import (
     images_text_handler
 )
 
+# NEW: sort questions by subject + integrated questions
+from handlers.recategorize import cmd_recategorize, recat_callback
+
 # NEW: knockout tournament (played in the group chat)
 from handlers.tournament import (
     tournament_handler,
@@ -188,6 +191,7 @@ def main():
 
     # ADMIN IMAGE BANK (browse + delete)
     app.add_handler(CommandHandler("images", cmd_images))
+    app.add_handler(CommandHandler("recategorize", cmd_recategorize))
 
     # KNOCKOUT TOURNAMENT
     app.add_handler(CommandHandler("tournament", tournament_handler))
@@ -316,6 +320,9 @@ def main():
             pattern=r'^tn_'
         )
     )
+
+    # RECATEGORIZE CALLBACKS
+    app.add_handler(CallbackQueryHandler(recat_callback, pattern=r'^recat_'))
 
     # ADMIN IMAGE BANK CALLBACKS
     app.add_handler(
