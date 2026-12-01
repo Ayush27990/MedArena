@@ -32,7 +32,9 @@ logger = logging.getLogger(__name__)
 MAX_PLAYERS = 32
 MIN_PLAYERS = 2
 QUESTIONS_PER_MATCH = 5   # both players answer every question
-TIME_PER_Q = 30           # seconds per question
+TIME_SHORT_Q = 30         # seconds for a short question
+TIME_LONG_Q = 60          # seconds for a long question
+LONG_Q_WORDS = 60         # question + options with this many words (or more) = long
 MIN_QUESTIONS_NEEDED = 10
 XP_MATCH_WIN = 20
 XP_CHAMPION = 100
@@ -353,6 +355,13 @@ async def _bot_answer(t: dict, state: dict, pid: int, letters: list):
 
 # ─── Playing the tournament ──────────────────────────────────────────
 
+def _time_for(mcq) -> int:
+    """30s for a short question, 60s for a long one (counted by words in question + options)."""
+    parts = [mcq["question"]] + [mcq.get("option_" + c) for c in "abcde"]
+    words = sum(len(str(x).split()) for x in parts if x)
+    return TIME_LONG_Q if words >= LONG_Q_WORDS else TIME_SHORT_Q
+
+
 async def _ask_question(bot, t: dict, mcq, q_no: int, p1: dict, p2: dict, scores: dict):
     """Post one question; both players answer. Returns {player_id: {"correct", "time", "letter"}}."""
     chat_id = t["chat_id"]
@@ -363,6 +372,7 @@ async def _ask_question(bot, t: dict, mcq, q_no: int, p1: dict, p2: dict, scores
         opts.append(("E", mcq["option_e"]))
     opts = [(l, o) for l, o in opts if o and str(o).strip()]
 
+    time_limit = _time_for(mcq)
     token = uuid.uuid4().hex[:6]
     state = {
         "token": token, "players": {p1["id"], p2["id"]}, "answers": {},
@@ -376,7 +386,7 @@ async def _ask_question(bot, t: dict, mcq, q_no: int, p1: dict, p2: dict, scores
 
     text = (header(scores[p1["id"]], scores[p2["id"]]) + "\n\n" + str(mcq["question"]) + "\n\n" +
             "\n".join(l + ". " + str(o) for l, o in opts) +
-            "\n\n⏱ " + str(TIME_PER_Q) + "s · both players answer · the answer stays hidden until the end")
+            "\n\n⏱ " + str(time_limit) + "s · both players answer · the answer stays hidden until the end")
     kb = InlineKeyboardMarkup([[
         InlineKeyboardButton(l, callback_data="tn_a:" + token + ":" + l) for l, _ in opts
     ]])
@@ -399,7 +409,7 @@ async def _ask_question(bot, t: dict, mcq, q_no: int, p1: dict, p2: dict, scores
             task.add_done_callback(t["bg"].discard)
 
     try:
-        await asyncio.wait_for(state["event"].wait(), timeout=TIME_PER_Q)
+        await asyncio.wait_for(state["event"].wait(), timeout=time_limit)
     except asyncio.TimeoutError:
         pass
     t["q"] = None   # closes the question: later taps are ignored
