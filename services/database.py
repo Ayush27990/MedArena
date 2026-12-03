@@ -124,6 +124,15 @@ async def init_db():
                 created_at     TIMESTAMPTZ DEFAULT NOW()
             );
 
+            -- Questions reported by players, waiting for the admin's decision
+            CREATE TABLE IF NOT EXISTS mcq_reports (
+                mcq_id      INT REFERENCES mcqs(id) ON DELETE CASCADE,
+                user_id     BIGINT NOT NULL,
+                resolved    BOOLEAN DEFAULT FALSE,
+                created_at  TIMESTAMPTZ DEFAULT NOW(),
+                PRIMARY KEY (mcq_id, user_id)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_mcqs_subject    ON mcqs(subject);
             CREATE INDEX IF NOT EXISTS idx_mcqs_difficulty ON mcqs(difficulty);
             CREATE INDEX IF NOT EXISTS idx_mcqs_approved   ON mcqs(approved);
@@ -511,3 +520,34 @@ async def get_mcq_id_by_hash(hash: str):
         return await conn.fetchval(
             "SELECT id FROM mcqs WHERE hash=$1", hash
         )
+
+
+# ─── Question reports ───────────────────────────────────────────────
+
+async def add_report(mcq_id: int, user_id: int) -> str:
+    """Returns "duplicate", "first" (no open report yet) or "added"."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        open_before = await conn.fetchval(
+            "SELECT COUNT(*) FROM mcq_reports WHERE mcq_id=$1 AND resolved=FALSE", mcq_id)
+        row = await conn.fetchrow(
+            "INSERT INTO mcq_reports (mcq_id, user_id) VALUES ($1,$2) "
+            "ON CONFLICT DO NOTHING RETURNING mcq_id", mcq_id, user_id)
+        if not row:
+            return "duplicate"
+        return "added" if open_before else "first"
+
+
+async def remove_report(mcq_id: int, user_id: int):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM mcq_reports WHERE mcq_id=$1 AND user_id=$2", mcq_id, user_id)
+
+
+async def resolve_reports(mcq_id: int) -> int:
+    """Marks the open reports as reviewed; returns how many there were."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "UPDATE mcq_reports SET resolved=TRUE WHERE mcq_id=$1 AND resolved=FALSE RETURNING user_id", mcq_id)
+        return len(rows)
