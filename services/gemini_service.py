@@ -101,13 +101,13 @@ Return ONLY a JSON array, no other text, no markdown. Each item:
 {{"question": "...", "options": ["...", "...", "...", "..."], "correct": "A", "explanation": "..."}}"""
 
 
-def _build_reassess_prompt(mcq: dict, has_image: bool, hint: str = "") -> str:
+def _build_reassess_prompt(mcq: dict, has_image: bool, hint: str = "",
+                           max_q: int = MAX_QUESTION, max_opt: int = MAX_OPTION) -> str:
     opts = "\n".join(f"{l}. {o}" for l, o in zip("ABCD", mcq["options"]))
     image_line = ("\nThe question refers to the attached image. Look at it carefully and use it.\n"
                   if has_image else "")
     if has_image and hint:
         image_line += f'The image was sent with this caption; read them together: "{hint[:1024]}"\n'
-    max_q = MAX_IMAGE_QUESTION if has_image else MAX_QUESTION
     return f"""You are a senior medical examiner double-checking an MCQ before it is published to students.
 {image_line}
 Question: {mcq['question']}
@@ -122,7 +122,7 @@ Task:
    FIX it with as few changes as possible (usually just "correct" and "explanation") and use "verdict": "fixed".
 4. "note": one short sentence (at most 150 characters) saying what you checked or changed.
 
-Limits: question at most {max_q} characters, each option at most 90 characters, explanation at most 180 characters,
+Limits: question at most {max_q} characters, each option at most {max_opt} characters, explanation at most 180 characters,
 exactly 4 options, no "A." prefixes inside options, "correct" is one letter A-D.
 
 Return ONLY one JSON object, no markdown:
@@ -218,7 +218,7 @@ def _extract_json_object(text: str) -> dict:
     return data
 
 
-def _clean_one(item, max_question: int = MAX_QUESTION) -> dict | None:
+def _clean_one(item, max_question: int = MAX_QUESTION, max_option: int = MAX_OPTION) -> dict | None:
     """Return a clean MCQ dict that Telegram can post, or None if it is unusable."""
     try:
         q = str(item.get("question", "")).strip()
@@ -232,7 +232,7 @@ def _clean_one(item, max_question: int = MAX_QUESTION) -> dict | None:
         q
         and len(q) <= max_question
         and len(opts) == 4
-        and all(o and len(o) <= MAX_OPTION for o in opts)
+        and all(o and len(o) <= max_option for o in opts)
         and len({o.lower() for o in opts}) == 4
         and correct in ("A", "B", "C", "D")
     )
@@ -451,13 +451,19 @@ async def generate_mcqs(topic: str, count: int = 5, level: str | None = None,
 
 
 async def reassess_mcq(mcq: dict, provider: str = "gemini",
-                       image: bytes | None = None, hint: str = "") -> tuple[dict, str]:
+                       image: bytes | None = None, hint: str = "",
+                       bank: bool = False) -> tuple[dict, str]:
     """
     Ask the AI to double-check an MCQ (and fix a wrong answer key).
     Returns (fixed_mcq, note). fixed_mcq only has question/options/correct/explanation.
     """
-    prompt = _build_reassess_prompt(mcq, bool(image), hint)
+    # bank=True: a stored question, which may be longer than a Telegram poll allows
     max_q = MAX_IMAGE_QUESTION if image else MAX_QUESTION
+    max_opt = MAX_OPTION
+    if bank:
+        max_q = max(MAX_IMAGE_QUESTION, len(mcq["question"]))
+        max_opt = max([MAX_OPTION] + [len(o) for o in mcq["options"]])
+    prompt = _build_reassess_prompt(mcq, bool(image), hint, max_q, max_opt)
     last = GeminiError("The re-check was not usable. Please try again.")
     for attempt in range(2):
         text = await _ask(prompt, provider, image=image, temperature=0.2)
@@ -467,7 +473,7 @@ async def reassess_mcq(mcq: dict, provider: str = "gemini",
             last = e
             await asyncio.sleep(1)
             continue
-        fixed = _clean_one(obj, max_q)
+        fixed = _clean_one(obj, max_q, max_opt)
         if fixed:
             return fixed, str(obj.get("note", "") or "").strip()[:200]
         last = GeminiError("The AI's corrected question was not usable. Please try again.")
