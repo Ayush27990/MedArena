@@ -5,6 +5,8 @@ Knockout Tournament (played in the group chat)
                           (topic is matched against subject, topic and question text)
   Start button            admin starts the knockout bracket
   /endtournament          admin stops a running tournament
+  🚩 Report button        on every question; the report goes to the admin (handlers/report.py)
+  When it ends, questions and other tournament messages are deleted; only the result stays.
 
 Rules
   - 1v1 matches, one match at a time, everyone watches in the group
@@ -22,6 +24,7 @@ import random
 import time
 import uuid
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import RetryAfter
 from telegram.ext import ContextTypes
 from config import ADMIN_IDS
 from services.database import get_pool, upsert_user, add_xp
@@ -38,9 +41,33 @@ LONG_Q_WORDS = 60         # question + options with this many words (or more) = 
 MIN_QUESTIONS_NEEDED = 10
 XP_MATCH_WIN = 20
 XP_CHAMPION = 100
+CLEANUP_DELAY = 60        # seconds after the result before questions disappear (time to report)
 
 # chat_id -> tournament state (kept in memory; lost if the bot restarts)
 _tournaments: dict = {}
+_cleanup_tasks: set = set()   # keeps delayed clean-up tasks alive
+
+
+async def _say(bot, t: dict, text: str, **kwargs):
+    """Send a temporary tournament message (deleted when the tournament ends)."""
+    msg = await bot.send_message(t["chat_id"], text, **kwargs)
+    t["msgs"].append(msg.message_id)
+    return msg
+
+
+async def _cleanup(bot, chat_id: int, message_ids: list, delay: float):
+    await asyncio.sleep(delay)
+    for mid in message_ids:
+        for attempt in (1, 2):
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=mid)
+                break
+            except RetryAfter as e:          # Telegram flood limit: wait, then try once more
+                wait = e.retry_after
+                await asyncio.sleep(getattr(wait, "total_seconds", lambda: wait)() + 1)
+            except Exception as e:
+                logger.warning("Could not delete tournament message: " + str(e))
+                break
 
 
 # ─── Small helpers ───────────────────────────────────────────────────
@@ -186,6 +213,7 @@ async def tournament_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
         "cancel": False, "q": None, "used": set(), "task": None,
         "test": chat.type == "private",   # private chat = test mode with practice bot players
         "bots": set(), "bot_n": 0, "bg": set(),
+        "msgs": [], "results": [],
     }
     _tournaments[chat.id] = t
     sent = await msg.reply_text(_lobby_text(t), reply_markup=_lobby_markup(t))
@@ -387,19 +415,22 @@ async def _ask_question(bot, t: dict, mcq, q_no: int, p1: dict, p2: dict, scores
     text = (header(scores[p1["id"]], scores[p2["id"]]) + "\n\n" + str(mcq["question"]) + "\n\n" +
             "\n".join(l + ". " + str(o) for l, o in opts) +
             "\n\n⏱ " + str(time_limit) + "s · both players answer · the answer stays hidden until the end")
-    kb = InlineKeyboardMarkup([[
-        InlineKeyboardButton(l, callback_data="tn_a:" + token + ":" + l) for l, _ in opts
-    ]])
+    report_row = [InlineKeyboardButton("🚩 Report question", callback_data="rep_q:" + str(mcq["id"]))]
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(l, callback_data="tn_a:" + token + ":" + l) for l, _ in opts],
+        report_row,
+    ])
 
     photo_id = None
     if mcq.get("image_file_id"):
         try:
             pm = await bot.send_photo(chat_id, mcq["image_file_id"])
             photo_id = pm.message_id
+            t["msgs"].append(photo_id)
         except Exception:
             logger.exception("Could not send the tournament image")
 
-    msg = await bot.send_message(chat_id, text, reply_markup=kb)
+    msg = await _say(bot, t, text, reply_markup=kb)
     state["start"] = time.monotonic()
 
     for pid in (p1["id"], p2["id"]):
@@ -435,7 +466,8 @@ async def _ask_question(bot, t: dict, mcq, q_no: int, p1: dict, p2: dict, scores
     if explanation:
         result += "\n\n📖 " + explanation[:500]
     try:
-        await bot.edit_message_text(chat_id=chat_id, message_id=msg.message_id, text=result)
+        await bot.edit_message_text(chat_id=chat_id, message_id=msg.message_id, text=result,
+                                    reply_markup=InlineKeyboardMarkup([report_row]))
     except Exception:
         logger.exception("Could not show the question result")
 
@@ -443,6 +475,7 @@ async def _ask_question(bot, t: dict, mcq, q_no: int, p1: dict, p2: dict, scores
     if photo_id:
         try:
             await bot.delete_message(chat_id=chat_id, message_id=photo_id)
+            t["msgs"].remove(photo_id)
         except Exception:
             pass
     return answers
@@ -451,8 +484,8 @@ async def _ask_question(bot, t: dict, mcq, q_no: int, p1: dict, p2: dict, scores
 async def _play_match(bot, t: dict, p1: dict, p2: dict, round_label: str):
     """Plays one match. Returns the winner (a player dict) or None if cancelled."""
     chat_id = t["chat_id"]
-    await bot.send_message(
-        chat_id,
+    await _say(
+        bot, t,
         "⚔️ " + round_label + "\n" + p1["name"] + "  vs  " + p2["name"] +
         "\n\n" + str(QUESTIONS_PER_MATCH) + " questions — the player with the most correct "
         "answers wins. If it's a tie, faster answers win. Get ready…")
@@ -496,8 +529,11 @@ async def _play_match(bot, t: dict, p1: dict, p2: dict, round_label: str):
         winner = random.choice([p1, p2])
         note = " (tied — decided by a coin toss 🪙)"
 
-    await bot.send_message(
-        chat_id,
+    loser = p2 if winner is p1 else p1
+    t["results"].append(round_label + ": " + winner["name"] + " beat " + loser["name"] + " " +
+                        str(max(s1, s2)) + "–" + str(min(s1, s2)))
+    await _say(
+        bot, t,
         "🏁 " + winner["name"] + " wins the match " + str(max(s1, s2)) + "–" + str(min(s1, s2)) +
         "!" + note)
     try:
@@ -527,7 +563,7 @@ async def _run_tournament(bot, t: dict):
                     lines.append("🎟 " + a["name"] + " — bye (goes straight through)")
                 else:
                     lines.append("⚔️ " + a["name"] + " vs " + b["name"])
-            await bot.send_message(chat_id, "\n".join(lines))
+            await _say(bot, t, "\n".join(lines))
             await asyncio.sleep(5)
 
             winners = []
@@ -551,7 +587,10 @@ async def _run_tournament(bot, t: dict):
         if runner_up:
             text += "\n🥈 Runner-up: " + runner_up["name"]
         text += "\n\n🎉 Congratulations! +" + str(XP_CHAMPION) + " XP for the champion."
+        if t["results"]:
+            text += "\n\n📋 Match results\n" + "\n".join(t["results"])
         await bot.send_message(chat_id, text)
+        t["finished"] = True
         try:
             await add_xp(champion["id"], XP_CHAMPION)
         except Exception:
@@ -564,5 +603,11 @@ async def _run_tournament(bot, t: dict):
         except Exception:
             pass
     finally:
+        # Remove the questions: after a short pause if it finished, at once if stopped.
+        ids = [t["lobby_msg_id"]] + t["msgs"]
+        delay = CLEANUP_DELAY if t.get("finished") else 0
+        task = asyncio.create_task(_cleanup(bot, chat_id, ids, delay))
+        _cleanup_tasks.add(task)
+        task.add_done_callback(_cleanup_tasks.discard)
         if _tournaments.get(chat_id) is t:
             _tournaments.pop(chat_id, None)

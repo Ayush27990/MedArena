@@ -100,6 +100,9 @@ from handlers.tournament import (
     tournament_callback
 )
 
+# Players report a question; the admin keeps or deletes it
+from handlers.report import report_callback
+
 from services.database import init_db
 
 
@@ -320,6 +323,9 @@ def main():
             pattern=r'^tn_'
         )
     )
+
+    # QUESTION REPORTS
+    app.add_handler(CallbackQueryHandler(report_callback, pattern=r'^rep_'))
 
     # RECATEGORIZE CALLBACKS
     app.add_handler(CallbackQueryHandler(recat_callback, pattern=r'^recat_'))
