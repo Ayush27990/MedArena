@@ -325,7 +325,7 @@ def main():
     )
 
     # QUESTION REPORTS
-    app.add_handler(CallbackQueryHandler(report_callback, pattern=r'^rep_'))
+    app.add_handler(CallbackQueryHandler(report_callback, pattern=r'^rep_', block=False))
 
     # RECATEGORIZE CALLBACKS
     app.add_handler(CallbackQueryHandler(recat_callback, pattern=r'^recat_'))
