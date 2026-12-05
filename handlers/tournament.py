@@ -177,18 +177,45 @@ async def _missing_channels(bot, user_id: int) -> list:
     return missing
 
 
-async def _show_channels(bot, t: dict):
-    """Posts the join buttons once per tournament."""
-    if t.get("channels_shown"):
-        return
-    t["channels_shown"] = True
-    rows = [[InlineKeyboardButton("📢 " + str(chat).lstrip("@"), url=link)]
-            for chat, link in REQUIRED_CHANNELS if link]
+_channel_info: dict = {}   # channel -> (title, join link), looked up once
+
+
+async def _channel_button(bot, chat, link: str):
+    """(title, link) for a channel. Without a link in REQUIRED_CHANNELS the bot finds or makes one."""
+    if chat in _channel_info:
+        return _channel_info[chat]
+    title = str(chat).lstrip("@")
     try:
-        await _say(bot, t, "📢 To play, join all these channels, then tap ✋ Join again.",
-                   reply_markup=InlineKeyboardMarkup(rows))
+        info = await bot.get_chat(chat)
+        title = info.title or title
+        if not link:
+            link = ("https://t.me/" + info.username) if info.username else info.invite_link
+        if not link:      # needs the admin right "Invite users via link"
+            link = (await bot.create_chat_invite_link(chat)).invite_link
+    except Exception as e:
+        logger.warning("No join link for channel " + str(chat) + ": " + str(e))
+    if link:
+        _channel_info[chat] = (title, link)
+    return title, link
+
+
+async def _show_channels(bot, t: dict):
+    """Posts the join buttons (again at most every 30 seconds, so they stay visible)."""
+    if time.monotonic() - t.get("channels_shown", -1000) < 30:
+        return
+    t["channels_shown"] = time.monotonic()
+    rows = []
+    for chat, link in REQUIRED_CHANNELS:
+        title, link = await _channel_button(bot, chat, link)
+        if link:
+            rows.append([InlineKeyboardButton("📢 " + title, url=link)])
+    text = "📢 To play, join all these channels, then tap ✋ Join again."
+    if len(rows) < len(REQUIRED_CHANNELS):
+        text += "\n⚠️ Some links are missing. Admin: let the bot invite users in every channel."
+    try:
+        await _say(bot, t, text, reply_markup=InlineKeyboardMarkup(rows))
     except Exception:
-        t["channels_shown"] = False
+        t.pop("channels_shown", None)
         logger.exception("Could not show the channel buttons")
 
 
