@@ -20,6 +20,7 @@ Rules
 
 import asyncio
 import logging
+import os
 import random
 import time
 import uuid
@@ -42,6 +43,21 @@ MIN_QUESTIONS_NEEDED = 10
 XP_MATCH_WIN = 20
 XP_CHAMPION = 100
 CLEANUP_DELAY = 60        # seconds after the result before questions disappear (time to report)
+
+# Channels a player must join before entering. Set in your host's environment variables:
+#   REQUIRED_CHANNELS=@channel_one,@channel_two
+# Private channel:  -1001234567890|https://t.me/+inviteCode
+# The bot MUST be an admin in every listed channel. Empty = no check.
+REQUIRED_CHANNELS = []    # list of (chat_id or @username, join link)
+for _item in os.getenv("REQUIRED_CHANNELS", "").split(","):
+    _chat, _, _link = _item.strip().partition("|")
+    if not _chat:
+        continue
+    if _chat.lstrip("-").isdigit():
+        REQUIRED_CHANNELS.append((int(_chat), _link))
+    else:
+        _chat = "@" + _chat.lstrip("@")
+        REQUIRED_CHANNELS.append((_chat, _link or "https://t.me/" + _chat[1:]))
 
 # chat_id -> tournament state (kept in memory; lost if the bot restarts)
 _tournaments: dict = {}
@@ -143,6 +159,39 @@ def _make_pairs(players: list):
     return pairs, size
 
 
+# ─── Channel subscription check ──────────────────────────────────────
+
+async def _missing_channels(bot, user_id: int) -> list:
+    """Required channels this user has not joined. If a check fails, it counts as not joined."""
+    missing = []
+    for chat, link in REQUIRED_CHANNELS:
+        try:
+            m = await bot.get_chat_member(chat, user_id)
+            joined = (m.status in ("creator", "administrator", "member")
+                      or (m.status == "restricted" and m.is_member))
+        except Exception as e:
+            logger.warning("Cannot check channel " + str(chat) + " (is the bot an admin there?): " + str(e))
+            joined = False
+        if not joined:
+            missing.append((chat, link))
+    return missing
+
+
+async def _show_channels(bot, t: dict):
+    """Posts the join buttons once per tournament."""
+    if t.get("channels_shown"):
+        return
+    t["channels_shown"] = True
+    rows = [[InlineKeyboardButton("📢 " + str(chat).lstrip("@"), url=link)]
+            for chat, link in REQUIRED_CHANNELS if link]
+    try:
+        await _say(bot, t, "📢 To play, join all these channels, then tap ✋ Join again.",
+                   reply_markup=InlineKeyboardMarkup(rows))
+    except Exception:
+        t["channels_shown"] = False
+        logger.exception("Could not show the channel buttons")
+
+
 # ─── Lobby ───────────────────────────────────────────────────────────
 
 def _lobby_text(t: dict) -> str:
@@ -186,6 +235,11 @@ async def _edit_lobby(bot, t: dict, text: str = None, markup="keep"):
     except Exception as e:
         if "not modified" not in str(e).lower():
             logger.warning("Could not update the lobby: " + str(e))
+
+
+async def _close_lobby(bot, t: dict):
+    await _edit_lobby(bot, t, text="❌ Tournament cancelled.", markup=None)
+    await _cleanup(bot, t["chat_id"], t["msgs"], 0)
 
 
 async def tournament_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -232,11 +286,11 @@ async def endtournament_handler(update: Update, context: ContextTypes.DEFAULT_TY
         await msg.reply_text("⛔ Only admins can stop a tournament.")
         return
     t["cancel"] = True
-    if t.get("q"):
-        t["q"]["event"].set()
-    if t["status"] == "lobby":
-        _tournaments.pop(chat.id, None)
-        await _edit_lobby(context.bot, t, text="❌ Tournament cancelled.", markup=None)
+    _tournaments.pop(chat.id, None)      # free the group at once, even if the game is stuck
+    if t.get("task"):
+        t["task"].cancel()               # its clean-up removes the questions
+    else:
+        await _close_lobby(context.bot, t)
     await msg.reply_text("🛑 Tournament stopped.")
 
 
@@ -273,6 +327,18 @@ async def tournament_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         if len(t["players"]) >= MAX_PLAYERS:
             await q.answer("The tournament is full.", show_alert=True)
             return
+        if user.id not in ADMIN_IDS:
+            missing = await _missing_channels(context.bot, user.id)
+            if missing:
+                await q.answer("❌ Join all our channels first (buttons in the group), "
+                               "then tap Join again.", show_alert=True)
+                await _show_channels(context.bot, t)
+                return
+            # things may have changed while we were checking
+            if (_tournaments.get(t["chat_id"]) is not t or t["status"] != "lobby"
+                    or len(t["players"]) >= MAX_PLAYERS):
+                await q.answer("Joining is closed.")
+                return
         t["players"][user.id] = _name(user)
         try:
             await upsert_user(user.id, user.username or "", user.full_name or "")
@@ -312,7 +378,7 @@ async def tournament_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
             return
         _tournaments.pop(t["chat_id"], None)
         await q.answer("Cancelled")
-        await _edit_lobby(context.bot, t, text="❌ Tournament cancelled.", markup=None)
+        await _close_lobby(context.bot, t)
         return
 
     if data == "tn_start":
