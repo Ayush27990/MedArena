@@ -17,6 +17,7 @@ import re
 import json
 import base64
 import asyncio
+import time
 import logging
 import httpx
 
@@ -25,6 +26,11 @@ from config import GROQ_API_KEY, GROQ_MODEL_SMART, SUBJECTS, groq_params
 logger = logging.getLogger(__name__)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+# One or more keys. Use keys from DIFFERENT Google projects: the free limit is per project.
+#   GEMINI_API_KEYS=keyA,keyB      (GEMINI_API_KEY is still read too)
+GEMINI_KEYS = list(dict.fromkeys(
+    k.strip() for k in (os.getenv("GEMINI_API_KEYS", "") + "," + GEMINI_API_KEY).split(",") if k.strip()))
+_cooldown: dict = {}      # (model, key number) -> time until it is skipped (after a 429)
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 # Optional: a different (faster) model just for photos. Empty = same as GEMINI_MODEL.
 GEMINI_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "").strip()
@@ -294,7 +300,7 @@ def _shrink_image(image: bytes, mime: str):
 
 async def _ask_gemini(prompt: str, image: bytes | None, mime: str, temperature: float,
                       model_override: str = "") -> str:
-    if not GEMINI_API_KEY:
+    if not GEMINI_KEYS:
         raise GeminiError("GEMINI_API_KEY is not set on the host. Add it in the environment variables and restart.")
 
     first = model_override or (GEMINI_IMAGE_MODEL if image and mime.startswith("image/") else "") or GEMINI_MODEL
@@ -311,11 +317,18 @@ async def _ask_gemini(prompt: str, image: bytes | None, mime: str, temperature: 
         parts.append({"inline_data": {"mime_type": mime, "data": base64.b64encode(image).decode()}})
     parts.append({"text": prompt})
 
-    headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
-    waits = [3]                 # one short retry per model, then move on to the fallback model
+    # Every (model, key) pair, best first. A pair that just got a 429 is skipped for a minute.
+    combos = [(m, i) for m in models for i in range(len(GEMINI_KEYS))]
+    now = time.monotonic()
+    ready = [c for c in combos if _cooldown.get(c, 0) <= now]
+    combos = ready or combos
+    waits = [3]                 # one short retry on a busy/network error, then move on
     last_error = "Gemini is busy right now. Please try again in a few minutes."
 
-    for model in models:
+    for n, (model, ki) in enumerate(combos):
+        is_last = n == len(combos) - 1
+        headers = {"x-goog-api-key": GEMINI_KEYS[ki], "Content-Type": "application/json"}
+        tag = f"{model}, key {ki + 1}"
         url = GEMINI_URL.format(model=model)
         gen_config = {"temperature": temperature}
         if model.startswith("gemini-4") and GEMINI_THINKING in ("low", "medium", "high"):
@@ -326,39 +339,43 @@ async def _ask_gemini(prompt: str, image: bytes | None, mime: str, temperature: 
                 async with httpx.AsyncClient(timeout=60) as client:
                     r = await client.post(url, headers=headers, json=payload)
             except httpx.HTTPError as e:
-                logger.error(f"Gemini network error ({model}, try {attempt + 1}): {type(e).__name__}: {e}")
+                logger.error(f"Gemini network error ({tag}, try {attempt + 1}): {type(e).__name__}: {e}")
                 last_error = "Could not reach Gemini. Please try again."
                 if attempt < len(waits):
                     await asyncio.sleep(waits[attempt])
                     continue
-                break  # next model
+                break  # next model/key
 
             if r.status_code in (429, 500, 502, 503, 504):
-                logger.warning(f"Gemini busy ({model}, try {attempt + 1}): HTTP {r.status_code}")
+                logger.warning(f"Gemini busy ({tag}, try {attempt + 1}): HTTP {r.status_code}")
                 last_error = ("Gemini rate limit reached. Try again in a minute." if r.status_code == 429
                               else "Gemini is busy right now. Please try again in a few minutes.")
-                if r.status_code == 429 and model != models[-1]:
-                    break  # limit reached: switch to the fallback model at once
+                if r.status_code == 429:
+                    _cooldown[(model, ki)] = time.monotonic() + 60
+                    if not is_last:
+                        break  # limit reached: switch to the next key/model at once
                 if attempt < len(waits):
                     await asyncio.sleep(waits[attempt])
                     continue
-                break  # next model
+                break  # next model/key
 
             if r.status_code != 200:
-                logger.error(f"Gemini HTTP {r.status_code} ({model}): {r.text[:500]}")
+                logger.error(f"Gemini HTTP {r.status_code} ({tag}): {r.text[:500]}")
                 if r.status_code == 404:
                     last_error = "Gemini model not found. Set GEMINI_MODEL to a model that exists in your account."
                 elif r.status_code in (400, 401, 403):
                     last_error = "Gemini rejected the request (check GEMINI_API_KEY and GEMINI_MODEL)."
+                    if r.status_code in (401, 403):
+                        _cooldown[(model, ki)] = time.monotonic() + 300   # bad key: skip it for a while
                 else:
                     last_error = f"Gemini error {r.status_code}."
-                break  # next model (a fallback may still work)
+                break  # next model/key (another one may still work)
 
             try:
                 parts_out = r.json()["candidates"][0]["content"]["parts"]
                 text = "".join(p.get("text", "") for p in parts_out)
             except (KeyError, IndexError, ValueError, TypeError) as e:
-                logger.error(f"Gemini bad response ({model}): {type(e).__name__}: {e}")
+                logger.error(f"Gemini bad response ({tag}): {type(e).__name__}: {e}")
                 last_error = "Gemini returned an empty or blocked answer. Try a different topic or image."
                 break
             if not text.strip():
