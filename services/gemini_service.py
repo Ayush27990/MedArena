@@ -2,7 +2,7 @@
 Gemini Service - writes new MCQs with the Gemini API (and, for a second opinion, Groq).
 
 Needs the GEMINI_API_KEY environment variable.
-Optional: GEMINI_MODEL (default below), GEMINI_FALLBACK_MODEL, GROQ_VISION_MODEL.
+Optional: GEMINI_MODEL (default below), GEMINI_FALLBACK_MODEL, GEMINI_IMAGE_MODEL, GEMINI_THINKING, GROQ_VISION_MODEL.
 
 What is in here
   generate_mcqs        text MCQs on a topic (or based on a source text/poll)
@@ -26,6 +26,10 @@ logger = logging.getLogger(__name__)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+# Optional: a different (faster) model just for photos. Empty = same as GEMINI_MODEL.
+GEMINI_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "").strip()
+# Gemini 4 models think at "high" by default, which is slow. low | medium | high
+GEMINI_THINKING = os.getenv("GEMINI_THINKING", "low").strip().lower()
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
@@ -268,14 +272,35 @@ def _match_subject(value) -> str | None:
 # Talking to the AI (Gemini or Groq)
 # ─────────────────────────────────────────────────────────────
 
+def _shrink_image(image: bytes, mime: str):
+    """Big photos make Gemini slower. Resize to 1600px on the long side. Falls back to the original."""
+    try:
+        import io
+        from PIL import Image
+        im = Image.open(io.BytesIO(image))
+        if max(im.size) <= 1600 and len(image) < 1_500_000:
+            return image, mime
+        im.thumbnail((1600, 1600))
+        if im.mode not in ("RGB", "L"):
+            im = im.convert("RGB")
+        out = io.BytesIO()
+        im.save(out, "JPEG", quality=85)
+        return out.getvalue(), "image/jpeg"
+    except Exception:
+        return image, mime
+
+
 async def _ask_gemini(prompt: str, image: bytes | None, mime: str, temperature: float) -> str:
     if not GEMINI_API_KEY:
         raise GeminiError("GEMINI_API_KEY is not set on the host. Add it in the environment variables and restart.")
 
-    models = [GEMINI_MODEL]
+    first = (GEMINI_IMAGE_MODEL if image and mime.startswith("image/") else "") or GEMINI_MODEL
+    models = [first]
     fallback = os.getenv("GEMINI_FALLBACK_MODEL", "").strip()
-    if fallback and fallback != GEMINI_MODEL:
+    if fallback and fallback != first:
         models.append(fallback)
+    if image and mime.startswith("image/"):
+        image, mime = _shrink_image(image, mime)
 
     parts = []
     if image:
@@ -283,15 +308,18 @@ async def _ask_gemini(prompt: str, image: bytes | None, mime: str, temperature: 
     parts.append({"text": prompt})
 
     headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
-    payload = {"contents": [{"parts": parts}], "generationConfig": {"temperature": temperature}}
-    waits = [3, 6, 12]          # pause before retry 2, 3, 4 (per model)
+    waits = [3]                 # one short retry per model, then move on to the fallback model
     last_error = "Gemini is busy right now. Please try again in a few minutes."
 
     for model in models:
         url = GEMINI_URL.format(model=model)
+        gen_config = {"temperature": temperature}
+        if model.startswith("gemini-4") and GEMINI_THINKING in ("low", "medium", "high"):
+            gen_config["thinkingConfig"] = {"thinkingLevel": GEMINI_THINKING}
+        payload = {"contents": [{"parts": parts}], "generationConfig": gen_config}
         for attempt in range(len(waits) + 1):
             try:
-                async with httpx.AsyncClient(timeout=90) as client:
+                async with httpx.AsyncClient(timeout=60) as client:
                     r = await client.post(url, headers=headers, json=payload)
             except httpx.HTTPError as e:
                 logger.error(f"Gemini network error ({model}, try {attempt + 1}): {type(e).__name__}: {e}")
@@ -305,6 +333,8 @@ async def _ask_gemini(prompt: str, image: bytes | None, mime: str, temperature: 
                 logger.warning(f"Gemini busy ({model}, try {attempt + 1}): HTTP {r.status_code}")
                 last_error = ("Gemini rate limit reached. Try again in a minute." if r.status_code == 429
                               else "Gemini is busy right now. Please try again in a few minutes.")
+                if r.status_code == 429 and model != models[-1]:
+                    break  # limit reached: switch to the fallback model at once
                 if attempt < len(waits):
                     await asyncio.sleep(waits[attempt])
                     continue
