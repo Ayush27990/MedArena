@@ -30,6 +30,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 #   GEMINI_API_KEYS=keyA,keyB      (GEMINI_API_KEY is still read too)
 GEMINI_KEYS = list(dict.fromkeys(
     k.strip() for k in (os.getenv("GEMINI_API_KEYS", "") + "," + GEMINI_API_KEY).split(",") if k.strip()))
+_no_thinking: set = set()   # models that rejected a thinking setting
 _cooldown: dict = {}      # (model, key number) -> time until it is skipped (after a 429)
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 # Optional: a different (faster) model just for photos. Empty = same as GEMINI_MODEL.
@@ -331,13 +332,20 @@ async def _ask_gemini(prompt: str, image: bytes | None, mime: str, temperature: 
         tag = f"{model}, key {ki + 1}"
         url = GEMINI_URL.format(model=model)
         gen_config = {"temperature": temperature}
-        if model.startswith("gemini-4") and GEMINI_THINKING in ("low", "medium", "high"):
+        if (model.startswith(("gemini-4", "gemini-3.8")) and model not in _no_thinking
+                and GEMINI_THINKING in ("low", "medium", "high")):
             gen_config["thinkingConfig"] = {"thinkingLevel": GEMINI_THINKING}
         payload = {"contents": [{"parts": parts}], "generationConfig": gen_config}
         for attempt in range(len(waits) + 1):
             try:
-                async with httpx.AsyncClient(timeout=60) as client:
+                # PDFs take longer to read. Anything else that takes 40s is stuck: move on.
+                async with httpx.AsyncClient(timeout=90 if mime == "application/pdf" else 40) as client:
                     r = await client.post(url, headers=headers, json=payload)
+            except httpx.TimeoutException:
+                logger.warning(f"Gemini too slow ({tag}): no answer in time, trying the next key/model")
+                last_error = "Gemini took too long to answer. Please try again."
+                _cooldown[(model, ki)] = time.monotonic() + 30
+                break  # next model/key at once, no retry here
             except httpx.HTTPError as e:
                 logger.error(f"Gemini network error ({tag}, try {attempt + 1}): {type(e).__name__}: {e}")
                 last_error = "Could not reach Gemini. Please try again."
@@ -361,6 +369,10 @@ async def _ask_gemini(prompt: str, image: bytes | None, mime: str, temperature: 
 
             if r.status_code != 200:
                 logger.error(f"Gemini HTTP {r.status_code} ({tag}): {r.text[:500]}")
+                if r.status_code == 400 and "thinkingConfig" in gen_config:
+                    _no_thinking.add(model)          # this model does not accept it: retry without
+                    gen_config.pop("thinkingConfig", None)
+                    continue
                 if r.status_code == 404:
                     last_error = "Gemini model not found. Set GEMINI_MODEL to a model that exists in your account."
                 elif r.status_code in (400, 401, 403):
