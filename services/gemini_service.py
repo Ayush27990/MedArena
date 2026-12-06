@@ -2,7 +2,7 @@
 Gemini Service - writes new MCQs with the Gemini API (and, for a second opinion, Groq).
 
 Needs the GEMINI_API_KEY environment variable.
-Optional: GEMINI_MODEL (default below), GEMINI_FALLBACK_MODEL, GEMINI_IMAGE_MODEL, GEMINI_THINKING, GROQ_VISION_MODEL.
+Optional: GEMINI_MODEL (default below), GEMINI_FALLBACK_MODEL, GEMINI_IMAGE_MODEL, GEMINI_REASSESS_MODEL, GEMINI_THINKING, GROQ_VISION_MODEL.
 
 What is in here
   generate_mcqs        text MCQs on a topic (or based on a source text/poll)
@@ -30,6 +30,8 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 GEMINI_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "").strip()
 # Gemini 4 models think at "high" by default, which is slow. low | medium | high
 GEMINI_THINKING = os.getenv("GEMINI_THINKING", "low").strip().lower()
+# Model used by the Reassess button (re-checking a question). Set empty to use GEMINI_MODEL.
+GEMINI_REASSESS_MODEL = os.getenv("GEMINI_REASSESS_MODEL", "gemini-3.8-flash").strip()
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
@@ -290,15 +292,17 @@ def _shrink_image(image: bytes, mime: str):
         return image, mime
 
 
-async def _ask_gemini(prompt: str, image: bytes | None, mime: str, temperature: float) -> str:
+async def _ask_gemini(prompt: str, image: bytes | None, mime: str, temperature: float,
+                      model_override: str = "") -> str:
     if not GEMINI_API_KEY:
         raise GeminiError("GEMINI_API_KEY is not set on the host. Add it in the environment variables and restart.")
 
-    first = (GEMINI_IMAGE_MODEL if image and mime.startswith("image/") else "") or GEMINI_MODEL
+    first = model_override or (GEMINI_IMAGE_MODEL if image and mime.startswith("image/") else "") or GEMINI_MODEL
     models = [first]
     fallback = os.getenv("GEMINI_FALLBACK_MODEL", "").strip()
-    if fallback and fallback != first:
-        models.append(fallback)
+    for extra in ([fallback] if fallback else []) + ([GEMINI_MODEL] if model_override else []):
+        if extra and extra not in models:
+            models.append(extra)
     if image and mime.startswith("image/"):
         image, mime = _shrink_image(image, mime)
 
@@ -419,10 +423,10 @@ async def _ask_groq(prompt: str, image: bytes | None, mime: str, temperature: fl
 
 
 async def _ask(prompt: str, provider: str = "gemini", image: bytes | None = None,
-               mime: str = "image/jpeg", temperature: float = 0.6) -> str:
+               mime: str = "image/jpeg", temperature: float = 0.6, model: str = "") -> str:
     if provider == "other":
         return await _ask_groq(prompt, image, mime, temperature)
-    return await _ask_gemini(prompt, image, mime, temperature)
+    return await _ask_gemini(prompt, image, mime, temperature, model)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -496,7 +500,7 @@ async def reassess_mcq(mcq: dict, provider: str = "gemini",
     prompt = _build_reassess_prompt(mcq, bool(image), hint, max_q, max_opt)
     last = GeminiError("The re-check was not usable. Please try again.")
     for attempt in range(2):
-        text = await _ask(prompt, provider, image=image, temperature=0.2)
+        text = await _ask(prompt, provider, image=image, temperature=0.2, model=GEMINI_REASSESS_MODEL)
         try:
             obj = _extract_json_object(text)
         except GeminiError as e:
