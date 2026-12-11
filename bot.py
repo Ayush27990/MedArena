@@ -101,6 +101,9 @@ from handlers.tournament import (
     tournament_callback
 )
 
+# NEW: live Kahoot-style group quiz (/livequiz /stopquiz /quizstatus)
+from handlers.live_quiz import register_live_quiz, recover_live_quizzes
+
 from services.database import init_db
 
 
@@ -115,6 +118,8 @@ logger = logging.getLogger(__name__)
 async def post_init(application: Application):
     await init_db()
     logger.info("Database initialized successfully")
+    # Deletes leftover messages of a live quiz that a restart cut off
+    await recover_live_quizzes(application.bot)
 
 
 async def handle_text(
@@ -198,6 +203,10 @@ def main():
     # KNOCKOUT TOURNAMENT
     app.add_handler(CommandHandler("tournament", tournament_handler))
     app.add_handler(CommandHandler("endtournament", endtournament_handler))
+
+    # LIVE GROUP QUIZ (own handler group -3; /leaderboard shows live standings
+    # only while a live quiz runs in that chat, otherwise the normal one answers)
+    register_live_quiz(app)
 
     # ADMIN IMAGE EDIT (reply to the "send new subject/note" prompt)
     app.add_handler(
