@@ -23,6 +23,7 @@ If TARGET_CHAT_IDS is empty, SOURCE_CHAT_IDS is used instead.
 
 import io
 import os
+import asyncio
 import time
 import uuid
 import random
@@ -36,6 +37,7 @@ from services.gemini_service import (
 from handlers.import_mcq import _process_mcq_dict
 
 logger = logging.getLogger(__name__)
+_bg_tasks: set = set()     # keeps the self-deleting confirmation tasks alive
 
 DEFAULT_COUNT = 5
 MAX_COUNT = 10
@@ -243,14 +245,16 @@ async def send_drafts(context: ContextTypes.DEFAULT_TYPE, admin_id: int, mcqs: l
     }
     _drafts(context)[batch] = data
 
+    data["image_msgs"] = {}
     delivered, shown_images = 0, set()
     for i, item in enumerate(items):
         image_id = item["mcq"].get("image_file_id")
         try:
             if image_id and image_id not in shown_images:
                 try:
-                    await context.bot.send_photo(admin_id, image_id)
+                    photo = await context.bot.send_photo(admin_id, image_id)
                     shown_images.add(image_id)
+                    data["image_msgs"][image_id] = photo.message_id
                 except Exception:
                     logger.exception("Could not show the draft image to the admin")
             sent = await context.bot.send_message(
@@ -405,6 +409,46 @@ async def _clear_buttons(context, chat_id: int, message_id: int | None, new_text
         pass
 
 
+async def _delete_msg(context, chat_id: int, message_id: int | None) -> bool:
+    if not message_id:
+        return True
+    try:
+        await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
+        return True
+    except Exception as e:
+        logger.warning(f"Could not delete message {message_id}: {e}")
+        return False
+
+
+async def _remove_draft(context, data: dict, idx: int, final_text: str) -> None:
+    """A draft is finished (sent, saved or skipped): delete it, and its image once no draft needs it.
+    If Telegram refuses to delete, fall back to showing the final status without buttons."""
+    item = data["items"][idx]
+    if not await _delete_msg(context, data["chat_id"], item["msg_id"]):
+        await _clear_buttons(context, data["chat_id"], item["msg_id"], final_text)
+        return
+    image_id = item["mcq"].get("image_file_id")
+    photo_id = data.get("image_msgs", {}).get(image_id)
+    if photo_id and all(i["status"] for i in data["items"]
+                        if i["mcq"].get("image_file_id") == image_id):
+        await _delete_msg(context, data["chat_id"], photo_id)
+        data["image_msgs"].pop(image_id, None)
+
+
+async def _say_briefly(context, chat_id: int, text: str, seconds: int = 20) -> None:
+    """A short confirmation that removes itself, so the chat stays clean."""
+    try:
+        msg = await context.bot.send_message(chat_id, text)
+    except Exception:
+        return
+    async def _later():
+        await asyncio.sleep(seconds)
+        await _delete_msg(context, chat_id, msg.message_id)
+    task = asyncio.create_task(_later())
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+
+
 # ─────────────────────────────────────────────────────────────
 # Reassess / Regenerate / Change layout
 # ─────────────────────────────────────────────────────────────
@@ -530,8 +574,8 @@ async def _send_item(context, data: dict, batch: str, idx: int, chats: list[int]
 
     if not failed:
         item["status"] = "sent"
-        await _clear_buttons(context, data["chat_id"], item["msg_id"],
-                             _preview_text(idx, len(data["items"]), item["mcq"]) + f"\n\n✅ Sent to {sent_names}")
+        await _remove_draft(context, data, idx,
+                            _preview_text(idx, len(data["items"]), item["mcq"]) + f"\n\n✅ Sent to {sent_names}")
         return True
 
     # Keep the buttons, with only the failed groups ticked, so a retry never posts twice.
@@ -558,8 +602,8 @@ async def _save_item(context, data: dict, batch: str, idx: int, admin_id: int) -
 
     if result == "saved":
         item["status"] = "saved"
-        await _clear_buttons(
-            context, data["chat_id"], item["msg_id"],
+        await _remove_draft(
+            context, data, idx,
             _preview_text(idx, len(data["items"]), item["mcq"]) +
             "\n\n💾 Saved as an approved question — not posted to any group")
     elif result == "duplicate":
@@ -580,9 +624,11 @@ async def _update_panel(context, data: dict, batch: str) -> None:
                 chat_id=data["chat_id"], message_id=data["panel_msg_id"],
                 text=_panel_text(data), reply_markup=_panel_markup(batch, data))
         else:
-            await context.bot.edit_message_text(
-                chat_id=data["chat_id"], message_id=data["panel_msg_id"],
-                text="📦 All drafts in this batch are done.")
+            if not await _delete_msg(context, data["chat_id"], data["panel_msg_id"]):
+                await context.bot.edit_message_text(
+                    chat_id=data["chat_id"], message_id=data["panel_msg_id"],
+                    text="📦 All drafts in this batch are done.")
+            data["panel_msg_id"] = None
     except Exception as e:
         if "not modified" not in str(e).lower():
             logger.warning(f"Could not update the panel: {e}")
@@ -662,7 +708,7 @@ async def generate_callback_handler(update: Update, context: ContextTypes.DEFAUL
         summary = f"✅ Sent {sent_n} MCQ(s) to {len(chats)} group(s)."
         if problems:
             summary += f"\n⚠️ {problems} draft(s) had a problem. See the note under each one."
-        await context.bot.send_message(data["chat_id"], summary)
+        await _say_briefly(context, data["chat_id"], summary, 30 if problems else 15)
         return
 
     if action == "gen_svall":
@@ -686,7 +732,7 @@ async def generate_callback_handler(update: Update, context: ContextTypes.DEFAUL
         summary = f"💾 Saved {saved_n} question(s) as approved — not posted to any group."
         if problems:
             summary += f"\n⚠️ {problems} draft(s) were duplicates or had a problem. See the note under each one."
-        await context.bot.send_message(data["chat_id"], summary)
+        await _say_briefly(context, data["chat_id"], summary, 30 if problems else 15)
         return
 
     # ── Buttons under one draft ──
@@ -730,8 +776,8 @@ async def generate_callback_handler(update: Update, context: ContextTypes.DEFAUL
     if action == "gen_no":
         item["status"] = "skipped"
         await q.answer("Skipped")
-        await _clear_buttons(context, data["chat_id"], item["msg_id"],
-                             _preview_text(idx, len(items), item["mcq"]) + "\n\n🗑 Skipped")
+        await _remove_draft(context, data, idx,
+                            _preview_text(idx, len(items), item["mcq"]) + "\n\n🗑 Skipped")
         await _update_panel(context, data, batch)
         return
 
