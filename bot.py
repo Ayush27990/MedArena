@@ -92,6 +92,7 @@ from handlers.admin_images import (
 
 # NEW: sort questions by subject + integrated questions
 from handlers.recategorize import cmd_recategorize, recat_callback
+from handlers.duplicates import cmd_duplicates, dup_callback
 
 # NEW: knockout tournament (played in the group chat)
 from handlers.tournament import (
@@ -99,9 +100,6 @@ from handlers.tournament import (
     endtournament_handler,
     tournament_callback
 )
-
-# Players report a question; the admin keeps or deletes it
-from handlers.report import report_callback
 
 from services.database import init_db
 
@@ -195,6 +193,7 @@ def main():
     # ADMIN IMAGE BANK (browse + delete)
     app.add_handler(CommandHandler("images", cmd_images))
     app.add_handler(CommandHandler("recategorize", cmd_recategorize))
+    app.add_handler(CommandHandler("duplicates", cmd_duplicates))
 
     # KNOCKOUT TOURNAMENT
     app.add_handler(CommandHandler("tournament", tournament_handler))
@@ -324,8 +323,8 @@ def main():
         )
     )
 
-    # QUESTION REPORTS
-    app.add_handler(CallbackQueryHandler(report_callback, pattern=r'^rep_', block=False))
+    # DUPLICATES CALLBACKS
+    app.add_handler(CallbackQueryHandler(dup_callback, pattern=r'^dup:'))
 
     # RECATEGORIZE CALLBACKS
     app.add_handler(CallbackQueryHandler(recat_callback, pattern=r'^recat_'))
