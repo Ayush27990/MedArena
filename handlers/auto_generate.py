@@ -115,7 +115,7 @@ async def _recent_questions(state: dict, subject: str) -> list[str]:
 
 
 async def _image_batch(state: dict, bot, level: str, provider: str = "gemini"):
-    """Try to build IMAGE questions from one bank image. Returns (mcqs, label, image_id) or None."""
+    """Try to build IMAGE questions from one bank image. Returns (mcqs, label, image_id, caption) or None."""
     rows = await pick_bank_images(1)
     if not rows:
         return None
@@ -125,8 +125,9 @@ async def _image_batch(state: dict, bot, level: str, provider: str = "gemini"):
     except Exception:
         logger.exception("Could not download image-bank image %s", row["id"])
         return None
+    note = (row["note"] or "").strip()      # the caption you sent with this image
     results = await generate_image_mcqs(
-        image, AUTO_DRAFT_COUNT, level=level, avoid=list(state["recent"]), provider=provider)
+        image, AUTO_DRAFT_COUNT, hint=note, level=level, avoid=list(state["recent"]), provider=provider)
     await bump_bank_image(row["id"])
 
     mcqs = []
@@ -137,7 +138,7 @@ async def _image_batch(state: dict, bot, level: str, provider: str = "gemini"):
             mcq["layout"] = pick_layout(mcq["question"])
         mcqs.append(mcq)
     label = "🖼 Image · " + (results[0]["subject"] or row["subject"] or "Mixed")
-    return mcqs, label, row["file_id"]
+    return mcqs, label, row["file_id"], note
 
 
 async def make_auto_draft(context: ContextTypes.DEFAULT_TYPE, force: bool = False,
@@ -182,13 +183,13 @@ async def _make_batch(context, state: dict, force: bool, want_image: bool | None
     if want_image is None:
         want_image = random.randint(1, 100) <= AUTO_IMAGE_PERCENT
 
-    mcqs, label, image_id, avoid, topic, used = None, None, None, [], None, ""
+    mcqs, label, image_id, avoid, topic, used, hint = None, None, None, [], None, "", ""
 
     if want_image:
         try:
             made = await _image_batch(state, context.bot, level)
             if made:
-                mcqs, label, image_id = made
+                mcqs, label, image_id, hint = made
                 topic = mcqs[0].get("subject") or "Image"
             elif force:
                 return "The image bank is empty. Send me some images first (any photo you send me is saved)."
@@ -223,7 +224,8 @@ async def _make_batch(context, state: dict, force: bool, want_image: bool | None
     try:
         await send_drafts(
             context, admin_id, mcqs, topic=topic, level=level, header=header,
-            avoid=avoid or list(state["recent"]), auto=True, source_image_id=image_id)
+            avoid=avoid or list(state["recent"]), auto=True, source_image_id=image_id,
+            hint=hint)
     except NoTargetGroups:
         return "No group is set up. Add TARGET_CHAT_IDS in the host's environment variables."
     except Exception as e:
