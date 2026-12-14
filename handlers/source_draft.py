@@ -174,9 +174,12 @@ async def source_photo_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         waiting = import_mcq.PENDING_BANK_IMAGES
         while len(waiting) >= import_mcq.MAX_PENDING_BANK_IMAGES:
             waiting.pop(next(iter(waiting)))
+        # The note stored with the image is YOUR caption (so later auto drafts stay related to the
+        # picture); without a caption it falls back to the topic the AI found.
         waiting[photo.file_id] = (photo.file_unique_id, first_visual["subject"],
-                                  first_visual["topic"], user.id)
-        extra = "🖼 The image is NOT saved yet. It is saved when you approve a question."
+                                  caption or first_visual["topic"], user.id)
+        extra = ("🖼 The image" + (" and its caption are" if caption else " is") +
+                 " NOT saved yet. Saved when you approve a question.")
 
     kind = ("image" if first_visual else "image (text page)") + (" + caption" if caption else "")
     await _send_batch(context, status, msg.chat_id, mcqs, kind=kind, wanted=SOURCE_DRAFT_COUNT,
