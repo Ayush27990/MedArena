@@ -36,8 +36,13 @@ commands people type; its own messages it can always delete.
 import asyncio
 import logging
 import math
+import os
+import random
+import re
 import time
 import uuid
+from datetime import datetime, time as dtime, timedelta
+from zoneinfo import ZoneInfo
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import RetryAfter, BadRequest
@@ -98,6 +103,10 @@ async def _ensure_table():
                 started_by  BIGINT,
                 message_ids BIGINT[] DEFAULT '{}',
                 started_at  TIMESTAMPTZ DEFAULT NOW()
+            );
+            CREATE TABLE IF NOT EXISTS live_quiz_used (
+                mcq_id   INT PRIMARY KEY,
+                used_at  TIMESTAMPTZ DEFAULT NOW()
             )
         """)
 
@@ -259,26 +268,54 @@ async def _can_control(bot, chat, user_id: int, t: dict | None = None) -> bool:
 
 # ─── Questions (READ ONLY) ───────────────────────────────────────────
 
-async def _fetch_questions(topic, limit: int):
-    """Random approved questions from the existing bank. SELECT only."""
+_BAD_OPTION = re.compile(
+    r"\b(all|none|both|neither)\b.{0,12}\b(above|these|of the)\b|\bboth\b|\bneither\b"
+    r"|\boption\s+[a-e]\b|^\s*[a-e]\s*(and|&|,)\s*[a-e]\s*$", re.IGNORECASE)
+
+
+def _shuffled(row) -> dict:
+    """A copy of the question with its options in random order (the saved bank has the
+    right answer at A far too often). Nothing is written back to the database."""
+    mcq = dict(row)
+    opts = _options(mcq)
+    letter = _correct_letter(mcq)
+    if len(opts) < 3 or letter not in dict(opts):
+        return mcq
+    texts = [v for _, v in opts]
+    right = dict(opts)[letter]
+    random.shuffle(texts)
+    for i, (l, _) in enumerate(opts):
+        mcq["option_" + l.lower()] = texts[i]
+    mcq["correct"] = opts[texts.index(right)][0]
+    return mcq
+
+
+async def _fetch_questions(topic, limit: int, fresh: bool = False):
+    """Random approved questions from the existing bank. SELECT only.
+    fresh=True skips questions that an earlier scheduled quiz already used."""
     sql = "SELECT * FROM mcqs WHERE approved = TRUE"
     params = []
     if not SHOW_IMAGES:
         sql += " AND image_file_id IS NULL"
+    if fresh:
+        sql += " AND id NOT IN (SELECT mcq_id FROM live_quiz_used)"
     if topic:
         sql += (" AND (subject ILIKE $1 OR topic ILIKE $1 OR question ILIKE $1"
                 " OR EXISTS (SELECT 1 FROM unnest(related_subjects) rs WHERE rs ILIKE $1))")
         params.append("%" + topic + "%")
-    sql += " ORDER BY RANDOM() LIMIT " + str(int(limit))
+    sql += " ORDER BY RANDOM() LIMIT " + str(int(limit) * 3)   # extra, some get skipped below
     pool = await get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(sql, *params)
     good = []
     for r in rows:
         opts = _options(r)
-        if len(opts) >= 2 and _correct_letter(r) in dict(opts):
-            good.append(r)
-    return good
+        if len(opts) < 2 or _correct_letter(r) not in dict(opts):
+            continue
+        if any(_BAD_OPTION.search(v) for _, v in opts):
+            continue            # \"All of the above\" style: not used in live quizzes
+        good.append(_shuffled(r))
+    return good[:int(limit)]
 
 
 def _options(mcq) -> list:
@@ -719,6 +756,172 @@ async def live_leaderboard_handler(update: Update, context: ContextTypes.DEFAULT
     raise ApplicationHandlerStop
 
 
+# ─── Scheduled daily quizzes (automatic) ─────────────────────────────
+#
+# Every day at each slot time the bot starts a live quiz in the groups from
+# TARGET_CHAT_IDS (the same groups your MCQ drafts go to), and posts a reminder
+# LIVE_QUIZ_NOTICE_MIN minutes before. Questions come from the approved bank, i.e.
+# only MCQs you already approved. A question is not repeated until the whole bank
+# has been used once.
+#
+# Environment variables (all optional):
+#   LIVE_QUIZ_AUTO         1 (default) or 0 - switch the daily quizzes on/off
+#   LIVE_QUIZ_SCHEDULE     quiz times, 24-hour, comma-separated (default 11:00,21:00)
+#   LIVE_QUIZ_NOTICE_MIN   reminder this many minutes before (default 60)
+#   LIVE_QUIZ_COUNT        questions per quiz (default 10)
+#   LIVE_QUIZ_TZ           time zone (default Asia/Kolkata)
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "off", "false", "no")
+
+
+def _env_int(name: str, default: int, low: int, high: int) -> int:
+    try:
+        return max(low, min(high, int(os.getenv(name, "").strip() or default)))
+    except ValueError:
+        return default
+
+
+def _slots() -> list:
+    out = []
+    for part in (os.getenv("LIVE_QUIZ_SCHEDULE", "").strip() or "11:00,21:00").split(","):
+        part = part.strip()
+        try:
+            h, m = part.split(":")
+            out.append((int(h), int(m)))
+        except ValueError:
+            logger.warning("live quiz: ignoring bad time in LIVE_QUIZ_SCHEDULE: " + part)
+    return [(h, m) for h, m in out if 0 <= h < 24 and 0 <= m < 60]
+
+
+def _label(h: int, m: int) -> str:
+    return datetime(2000, 1, 1, h, m).strftime("%I:%M %p").lstrip("0")
+
+
+async def _mark_used(ids: list):
+    try:
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            await conn.executemany(
+                "INSERT INTO live_quiz_used (mcq_id) VALUES ($1) ON CONFLICT DO NOTHING",
+                [(i,) for i in ids])
+    except Exception:
+        logger.exception("live quiz: could not remember which questions were used")
+
+
+async def _fresh_questions(count: int) -> list:
+    qs = await _fetch_questions(None, count, fresh=True)
+    if len(qs) < count:                      # bank used up once -> start a new round
+        try:
+            pool = await get_pool()
+            async with pool.acquire() as conn:
+                await conn.execute("DELETE FROM live_quiz_used")
+        except Exception:
+            logger.exception("live quiz: could not reset the used list")
+        qs = await _fetch_questions(None, count, fresh=True)
+    return qs
+
+
+async def _start_scheduled(bot, chat_id: int, questions: list) -> bool:
+    if chat_id in _quizzes:
+        return False                         # a quiz is already running there
+    t = {
+        "id": "lq_" + uuid.uuid4().hex[:10], "chat_id": chat_id, "creator": 0,
+        "topic": None, "questions": questions, "index": 0, "done": 0, "q": None,
+        "players": {}, "names": {}, "msgs": [],
+        "stop": asyncio.Event(), "task": None,
+    }
+    _quizzes[chat_id] = t
+    await _db_start(t)
+    bonus = (" + up to " + str(SPEED_BONUS_MAX) + " speed bonus") if SPEED_BONUS else ""
+    try:
+        await _send(
+            bot, t,
+            "🎯 LIVE QUIZ starting in " + str(START_DELAY) + " seconds!\n\n"
+            "📚 All subjects\n"
+            "❓ " + str(len(questions)) + " questions · ⏱ " + str(QUESTION_TIME) + "s each\n"
+            "🏅 " + str(POINTS_CORRECT) + " pts for a correct answer" + bonus + "\n\n"
+            "Everyone can play — just tap A, B, C or D. One answer per question, "
+            "no changing it. Fastest correct answers win the most points! 🍀")
+    except Exception:
+        logger.exception("live quiz: could not post the start message in " + str(chat_id))
+        _quizzes.pop(chat_id, None)
+        await _db_end(t["id"])
+        return False
+    t["task"] = asyncio.create_task(_run(bot, t))
+    _keep(t["task"])
+    return True
+
+
+async def _notice_job(context: ContextTypes.DEFAULT_TYPE):
+    from handlers.generate import _target_chats
+    label = context.job.data["label"]
+    minutes = context.job.data["minutes"]
+    when = "in 1 hour" if minutes == 60 else "in " + str(minutes) + " minutes"
+    for chat_id in _target_chats():
+        try:
+            await context.bot.send_message(
+                chat_id,
+                "⏰ LIVE QUIZ " + when + " — at " + label + " IST!\n"
+                "📚 " + str(context.job.data["count"]) + " questions, all subjects. "
+                "Be ready, the first correct answers win the most points. 🏆")
+        except Exception:
+            logger.exception("live quiz: could not post the reminder in " + str(chat_id))
+
+
+async def _quiz_job(context: ContextTypes.DEFAULT_TYPE):
+    from handlers.generate import _target_chats
+    count = context.job.data["count"]
+    try:
+        questions = await _fresh_questions(count)
+    except Exception:
+        logger.exception("live quiz: could not load questions for the scheduled quiz")
+        return
+    if not questions:
+        logger.warning("live quiz: no approved questions, scheduled quiz skipped")
+        for admin in ADMIN_IDS[:1]:
+            try:
+                await context.bot.send_message(
+                    admin, "⚠️ The scheduled live quiz was skipped: no approved questions in the bank.")
+            except Exception:
+                pass
+        return
+    started = 0
+    for chat_id in _target_chats():
+        if await _start_scheduled(context.bot, chat_id, questions):
+            started += 1
+    if started:
+        await _mark_used([q["id"] for q in questions])
+
+
+def schedule_live_quizzes(app: Application):
+    if not _env_flag("LIVE_QUIZ_AUTO", True):
+        logger.info("live quiz: daily scheduled quizzes are switched off (LIVE_QUIZ_AUTO=0)")
+        return
+    if app.job_queue is None:
+        logger.warning("live quiz: JobQueue missing, daily quizzes disabled")
+        return
+    tz = ZoneInfo(os.getenv("LIVE_QUIZ_TZ", "").strip() or "Asia/Kolkata")
+    count = _env_int("LIVE_QUIZ_COUNT", DEFAULT_QUESTIONS, 1, MAX_QUESTIONS)
+    notice = _env_int("LIVE_QUIZ_NOTICE_MIN", 60, 0, 600)
+    grace = {"misfire_grace_time": 300, "coalesce": True}
+    for h, m in _slots():
+        label = _label(h, m)
+        app.job_queue.run_daily(
+            _quiz_job, dtime(h, m, tzinfo=tz), data={"count": count},
+            name="live_quiz_" + label, job_kwargs=grace)
+        if notice:
+            when = datetime(2000, 1, 1, h, m) - timedelta(minutes=notice)
+            app.job_queue.run_daily(
+                _notice_job, dtime(when.hour, when.minute, tzinfo=tz),
+                data={"label": label, "count": count, "minutes": notice},
+                name="live_notice_" + label, job_kwargs=grace)
+        logger.info("live quiz: scheduled daily at " + label + " (" + str(tz) + ")")
+
+
 # ─── Registration (called from bot.py) ───────────────────────────────
 
 def register_live_quiz(app: Application, group: int = -3):
@@ -731,3 +934,4 @@ def register_live_quiz(app: Application, group: int = -3):
     # block=False: many people can tap at the same moment without queueing behind each other
     app.add_handler(CallbackQueryHandler(live_answer_callback, pattern=r"^lq:", block=False),
                     group=group)
+    schedule_live_quizzes(app)
