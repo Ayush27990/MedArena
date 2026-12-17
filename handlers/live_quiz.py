@@ -770,6 +770,9 @@ async def live_leaderboard_handler(update: Update, context: ContextTypes.DEFAULT
 #   LIVE_QUIZ_NOTICE_MIN   reminder this many minutes before (default 60)
 #   LIVE_QUIZ_COUNT        questions per quiz (default 10)
 #   LIVE_QUIZ_TZ           time zone (default Asia/Kolkata)
+#   LIVE_QUIZ_GROUP_LINK   your group's invite link: added to the reminder, and channels
+#                          get the 1-hour reminder with it
+#   LIVE_QUIZ_CHANNELS     0 (default) = groups only, 1 = channels get the quiz too
 
 def _env_flag(name: str, default: bool) -> bool:
     raw = os.getenv(name, "").strip().lower()
@@ -856,24 +859,62 @@ async def _start_scheduled(bot, chat_id: int, questions: list) -> bool:
     return True
 
 
-async def _notice_job(context: ContextTypes.DEFAULT_TYPE):
+async def _sorted_chats(bot) -> tuple:
+    """(groups, channels) from TARGET_CHAT_IDS. The type is asked from Telegram,
+    because a group and a channel both have -100 ids."""
     from handlers.generate import _target_chats
+    groups, channels = [], []
+    for chat_id in _target_chats():
+        try:
+            chat = await bot.get_chat(chat_id)
+        except Exception:
+            logger.warning("live quiz: cannot reach chat " + str(chat_id) + " (is the bot added?)")
+            continue
+        (channels if chat.type == "channel" else groups).append(chat_id)
+    return groups, channels
+
+
+async def _live_chats(bot) -> list:
+    """Chats that get the quiz itself: groups only (LIVE_QUIZ_CHANNELS=1 adds channels)."""
+    groups, channels = await _sorted_chats(bot)
+    return groups + (channels if _env_flag("LIVE_QUIZ_CHANNELS", False) else [])
+
+
+def _group_link() -> str:
+    return os.getenv("LIVE_QUIZ_GROUP_LINK", "").strip()
+
+
+async def _tell_channels(bot, text: str):
+    """Channels only get a short message pointing to the group (they can't play the quiz)."""
+    if not _group_link() or _env_flag("LIVE_QUIZ_CHANNELS", False):
+        return
+    _, channels = await _sorted_chats(bot)
+    for chat_id in channels:
+        try:
+            await bot.send_message(chat_id, text)
+        except Exception:
+            logger.exception("live quiz: could not post in channel " + str(chat_id))
+
+
+async def _notice_job(context: ContextTypes.DEFAULT_TYPE):
     label = context.job.data["label"]
     minutes = context.job.data["minutes"]
     when = "in 1 hour" if minutes == 60 else "in " + str(minutes) + " minutes"
-    for chat_id in _target_chats():
+    link = _group_link()
+    text = ("⏰ LIVE QUIZ " + when + " — at " + label + " IST!\n"
+            "📚 " + str(context.job.data["count"]) + " questions, all subjects. "
+            "Be ready, the first correct answers win the most points. 🏆")
+    if link:
+        text += "\n\n👉 Join the quiz here: " + link
+    for chat_id in await _live_chats(context.bot):
         try:
-            await context.bot.send_message(
-                chat_id,
-                "⏰ LIVE QUIZ " + when + " — at " + label + " IST!\n"
-                "📚 " + str(context.job.data["count"]) + " questions, all subjects. "
-                "Be ready, the first correct answers win the most points. 🏆")
+            await context.bot.send_message(chat_id, text)
         except Exception:
             logger.exception("live quiz: could not post the reminder in " + str(chat_id))
+    await _tell_channels(context.bot, text)
 
 
 async def _quiz_job(context: ContextTypes.DEFAULT_TYPE):
-    from handlers.generate import _target_chats
     count = context.job.data["count"]
     try:
         questions = await _fresh_questions(count)
@@ -890,7 +931,7 @@ async def _quiz_job(context: ContextTypes.DEFAULT_TYPE):
                 pass
         return
     started = 0
-    for chat_id in _target_chats():
+    for chat_id in await _live_chats(context.bot):
         if await _start_scheduled(context.bot, chat_id, questions):
             started += 1
     if started:
