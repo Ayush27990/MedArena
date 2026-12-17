@@ -14,6 +14,7 @@ so the admin can ask a different AI for a second opinion.
 
 import os
 import re
+import random
 import json
 import base64
 import asyncio
@@ -104,6 +105,7 @@ Write exactly {count} high-quality, exam-style MCQs on: {topic}{source_block}
 Rules:
 {style}
 - Exactly 4 options per question. Exactly ONE is correct. Wrong options must be plausible.
+- Never use \"All of the above\", \"None of the above\", \"Both A and B\" or any option that refers to other options.
 - Be factually accurate according to standard textbooks. Do not invent facts. If unsure, skip that point.
 - Do not repeat the same concept twice.{_avoid_block(avoid)}
 - Question: at most 280 characters. Each option: at most 90 characters. No "A." / "B." prefixes inside options.
@@ -248,12 +250,37 @@ def _clean_one(item, max_question: int = MAX_QUESTION, max_option: int = MAX_OPT
         and all(o and len(o) <= max_option for o in opts)
         and len({o.lower() for o in opts}) == 4
         and correct in ("A", "B", "C", "D")
+        and not has_bad_option(opts)
     )
     if not valid:
         return None
     if len(expl) > MAX_EXPLANATION:
         expl = expl[:MAX_EXPLANATION - 1].rstrip() + "…"
     return {"question": q, "options": opts, "correct": correct, "explanation": expl}
+
+
+_BAD_OPTION = re.compile(
+    r"\b(all|none|both|neither)\b.{0,12}\b(above|these|of the)\b|\bboth\b|\bneither\b"
+    r"|\boption\s+[a-e]\b|^\s*[a-e]\s*(and|&|,)\s*[a-e]\s*$", re.IGNORECASE)
+
+
+def has_bad_option(options) -> bool:
+    """True for options like 'All of the above' / 'None of the above' / 'Both A and B'."""
+    return any(_BAD_OPTION.search(str(o)) for o in options)
+
+
+def shuffle_options(mcq: dict) -> dict:
+    """Randomise where the right answer sits (the AI puts it at A far too often).
+    The 'correct' letter is recalculated."""
+    opts = list(mcq.get("options") or [])
+    letter = str(mcq.get("correct", "")).strip().upper()[:1]
+    if len(opts) != 4 or letter not in ("A", "B", "C", "D"):
+        return mcq
+    right = opts[ord(letter) - 65]
+    random.shuffle(opts)
+    mcq["options"] = opts
+    mcq["correct"] = "ABCD"[opts.index(right)]
+    return mcq
 
 
 def _clean_mcqs(raw_items: list) -> tuple[list[dict], int]:
@@ -265,7 +292,7 @@ def _clean_mcqs(raw_items: list) -> tuple[list[dict], int]:
             dropped += 1
             continue
         seen.add(mcq["question"].lower())
-        good.append(mcq)
+        good.append(shuffle_options(mcq))
     return good, dropped
 
 
@@ -585,6 +612,7 @@ async def generate_image_mcqs(image: bytes, count: int = 4, mime: str = "image/j
             uses_image = obj.get("uses_image") not in (False, "false", "False", 0)
             mcq = _clean_one(obj, MAX_IMAGE_QUESTION if uses_image else MAX_QUESTION)
             if mcq and mcq["question"].lower() not in {m["question"].lower() for m in got}:
+                shuffle_options(mcq)
                 mcq["uses_image"] = uses_image
                 mcq["subject"] = _match_subject(obj.get("subject"))
                 mcq["topic"] = str(obj.get("topic", "") or "").strip()[:60]
