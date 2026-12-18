@@ -19,7 +19,7 @@ Admin command (private chat):
 /auto changes last until the bot restarts. For permanent settings use the
 environment variables:
   AUTO_GENERATE      1 (default) or 0 - start switched on or off
-  AUTO_INTERVAL_MIN  minutes between batches (default 15)
+  AUTO_INTERVAL_MIN  minutes between batches (default 60)
   AUTO_DRAFT_COUNT   questions per batch (default 4)
   AUTO_MAX_PENDING   stop while this many BATCHES wait for you (default 6)
   AUTO_IMAGE_PERCENT chance (0-100) that a batch is image-based (default 30)
@@ -53,7 +53,7 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-AUTO_INTERVAL_MIN = _env_int("AUTO_INTERVAL_MIN", 15)
+AUTO_INTERVAL_MIN = _env_int("AUTO_INTERVAL_MIN", 60)
 AUTO_DRAFT_COUNT = min(10, _env_int("AUTO_DRAFT_COUNT", 4))
 AUTO_MAX_PENDING = _env_int("AUTO_MAX_PENDING", 6)
 STARTED_AT = time.time()
