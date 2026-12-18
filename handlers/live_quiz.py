@@ -770,6 +770,8 @@ async def live_leaderboard_handler(update: Update, context: ContextTypes.DEFAULT
 #   LIVE_QUIZ_NOTICE_MIN   reminder this many minutes before (default 60)
 #   LIVE_QUIZ_COUNT        questions per quiz (default 10)
 #   LIVE_QUIZ_TZ           time zone (default Asia/Kolkata)
+#   LIVE_QUIZ_CHAT_IDS     the group id(s) where the quiz runs, comma-separated. Set this if your
+#                          group is not in TARGET_CHAT_IDS (use /chatid in the group to get it)
 #   LIVE_QUIZ_GROUP_LINK   your group's invite link: added to the reminder, and channels
 #                          get the 1-hour reminder with it
 #   LIVE_QUIZ_CHANNELS     0 (default) = groups only, 1 = channels get the quiz too
@@ -874,8 +876,24 @@ async def _sorted_chats(bot) -> tuple:
     return groups, channels
 
 
+def _quiz_group_ids() -> list:
+    raw = os.getenv("LIVE_QUIZ_CHAT_IDS", "")
+    return [int(x.strip()) for x in raw.split(",") if x.strip().lstrip("-").isdigit()]
+
+
+async def chatid_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/chatid - shows the id and type of the chat it is sent in (to fill the variables)."""
+    chat = update.effective_chat
+    await update.effective_message.reply_text(
+        "Chat ID: " + str(chat.id) + "\nType: " + str(chat.type))
+
+
 async def _live_chats(bot) -> list:
-    """Chats that get the quiz itself: groups only (LIVE_QUIZ_CHANNELS=1 adds channels)."""
+    """Chats that get the quiz itself. If LIVE_QUIZ_CHAT_IDS is set, exactly those groups.
+    Otherwise the groups found in TARGET_CHAT_IDS (LIVE_QUIZ_CHANNELS=1 adds channels)."""
+    fixed = _quiz_group_ids()
+    if fixed:
+        return fixed
     groups, channels = await _sorted_chats(bot)
     return groups + (channels if _env_flag("LIVE_QUIZ_CHANNELS", False) else [])
 
@@ -971,6 +989,7 @@ def register_live_quiz(app: Application, group: int = -3):
     app.add_handler(CommandHandler("livequiz", livequiz_handler), group=group)
     app.add_handler(CommandHandler("stopquiz", stopquiz_handler), group=group)
     app.add_handler(CommandHandler("quizstatus", quizstatus_handler), group=group)
+    app.add_handler(CommandHandler("chatid", chatid_handler), group=group)
     app.add_handler(CommandHandler("leaderboard", live_leaderboard_handler), group=group)
     # block=False: many people can tap at the same moment without queueing behind each other
     app.add_handler(CallbackQueryHandler(live_answer_callback, pattern=r"^lq:", block=False),
