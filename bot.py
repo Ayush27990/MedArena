@@ -104,6 +104,9 @@ from handlers.tournament import (
 # NEW: live Kahoot-style group quiz (/livequiz /stopquiz /quizstatus)
 from handlers.live_quiz import register_live_quiz, recover_live_quizzes
 
+# NEW: admin backup / restore (/backup /restore)
+from handlers.backup import backup_command, restore_command
+
 from services.database import init_db
 
 
@@ -203,6 +206,17 @@ def main():
     # KNOCKOUT TOURNAMENT
     app.add_handler(CommandHandler("tournament", tournament_handler))
     app.add_handler(CommandHandler("endtournament", endtournament_handler))
+
+    # BACKUP / RESTORE (admin only)
+    # /restore works as a reply to the zip, or as the caption of the zip itself
+    app.add_handler(CommandHandler("backup", backup_command))
+    app.add_handler(CommandHandler("restore", restore_command))
+    app.add_handler(
+        MessageHandler(
+            filters.Document.ALL & filters.CaptionRegex(r'^/restore'),
+            restore_command
+        )
+    )
 
     # LIVE GROUP QUIZ (own handler group -3; /leaderboard shows live standings
     # only while a live quiz runs in that chat, otherwise the normal one answers)
