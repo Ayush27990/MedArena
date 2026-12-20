@@ -365,8 +365,8 @@ async def _ask_gemini(prompt: str, image: bytes | None, mime: str, temperature: 
         payload = {"contents": [{"parts": parts}], "generationConfig": gen_config}
         for attempt in range(len(waits) + 1):
             try:
-                # PDFs take longer to read. Anything else that takes 40s is stuck: move on.
-                async with httpx.AsyncClient(timeout=90 if mime == "application/pdf" else 40) as client:
+                # 90 seconds for everything (PDFs, photos and text): Gemini 4 can be slow.
+                async with httpx.AsyncClient(timeout=90) as client:
                     r = await client.post(url, headers=headers, json=payload)
             except httpx.TimeoutException:
                 logger.warning(f"Gemini too slow ({tag}): no answer in time, trying the next key/model")
